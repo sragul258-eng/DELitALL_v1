@@ -15,12 +15,25 @@ import subprocess
 import uuid
 import random
 import hashlib
+import struct
+import textwrap
+try:
+    import msvcrt
+except Exception:
+    msvcrt = None
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox
 
 # Optional libs (the app still runs with fallbacks if some libs missing)
+try:
+    import ctypes
+    from ctypes import wintypes
+except Exception:
+    ctypes = None
+    wintypes = None
+
 try:
     import pythoncom
 except Exception:
@@ -63,6 +76,12 @@ LOGO_ICON_FILENAME = "delitall.icon.png"   # window icon (PNG)
 VERIFICATION_BASE_URL = "https://verify.delitall.local/verify"
 OPERATOR_NAME = "DELitAll Operator"
 
+# SSD erasure method identifiers (Phase 2). These are added as extra choices in
+# the existing Wipe Mode selector; no existing HDD method is renamed or changed.
+SSD_METHOD_SATA = "SATA SSD - TRIM + Single Pass"
+SSD_METHOD_NVME = "NVMe SSD - TRIM + Single Pass"
+SSD_METHODS = (SSD_METHOD_SATA, SSD_METHOD_NVME)
+
 # ---------- Helpers ----------
 def resource_path(fname: str) -> str:
     """Return absolute path to resource for dev & PyInstaller bundles."""
@@ -101,6 +120,199 @@ def format_seconds(s):
         return f"{m}m {sec}s"
     return f"{sec}s"
 
+# ---------- Storage classification (SATA HDD / SATA SSD / NVMe SSD) ----------
+# Windows exposes the physical media type and bus type through the Storage WMI
+# namespace. These values are used instead of guessing from model-name strings.
+BUS_TYPE_NAMES = {
+    0: "Unknown", 1: "SCSI", 2: "ATAPI", 3: "ATA", 4: "IEEE 1394",
+    5: "SSA", 6: "Fibre Channel", 7: "USB", 8: "RAID", 9: "iSCSI",
+    10: "SAS", 11: "SATA", 12: "SD", 13: "MMC", 14: "Virtual",
+    15: "File Backed Virtual", 16: "Storage Spaces", 17: "NVMe",
+    18: "SCM", 19: "UFS",
+}
+MEDIA_TYPE_NAMES = {0: "Unspecified", 3: "HDD", 4: "SSD", 5: "SCM"}
+
+
+def _coerce_int(value, default=None):
+    try:
+        return int(value)
+    except Exception:
+        return default
+
+
+def _coerce_bool(value):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "yes"):
+            return True
+        if text in ("false", "0", "no"):
+            return False
+        return None
+    try:
+        return bool(int(value))
+    except Exception:
+        return None
+
+
+def classify_storage_device(bus_type, media_type):
+    """
+    Return a device-type label from OS-reported bus/media values.
+
+    The result is deliberately conservative: an SSD method is only allowed for
+    an exact 'SATA SSD' or 'NVMe SSD' classification. Model names are never
+    inspected, because a model string is not reliable evidence of the media.
+    """
+    bus = _coerce_int(bus_type, None)
+    media = _coerce_int(media_type, None)
+
+    if bus == 17:  # NVMe
+        if media == 4:
+            return "NVMe SSD"
+        if media == 5:
+            return "NVMe SCM"
+        return "NVMe (media unknown)"
+
+    if bus in (3, 11):  # ATA / SATA
+        if media == 4:
+            return "SATA SSD"
+        if media == 3:
+            return "SATA HDD"
+        return "SATA (media unknown)"
+
+    if bus == 7:
+        return "USB"
+    if bus == 8:
+        return "RAID"
+    if bus == 10:
+        return "SAS"
+    if bus == 14:
+        return "Virtual"
+    if bus == 15:
+        return "File Backed Virtual"
+    if bus == 16:
+        return "Storage Spaces"
+    if bus == 18:
+        return "SCM"
+    return "Unknown"
+
+
+def get_storage_device_map():
+    """
+    Return {physical_disk_index: classification_info} using the Windows Storage
+    WMI classes. Any failure is non-fatal and returns an empty/partial map; the
+    caller then reports the device type as unknown rather than guessing.
+    """
+    result = {}
+    if not is_windows() or wmi is None:
+        return result
+    try:
+        c = wmi.WMI(namespace=r"root\Microsoft\Windows\Storage")
+    except Exception:
+        return result
+
+    def pval(obj, name, default=None):
+        try:
+            return getattr(obj, name, default)
+        except Exception:
+            return default
+
+    try:
+        physical = list(c.MSFT_PhysicalDisk())
+    except Exception as e:
+        print("MSFT_PhysicalDisk query failed:", e)
+        physical = []
+    try:
+        disks = list(c.MSFT_Disk())
+    except Exception as e:
+        print("MSFT_Disk query failed:", e)
+        disks = []
+
+    phys_by_id = {}
+    phys_by_serial = {}
+    for p in physical:
+        did = _coerce_int(pval(p, "DeviceId"))
+        serial = str(pval(p, "SerialNumber", "") or "").strip()
+        info = {
+            "media_type": _coerce_int(pval(p, "MediaType")),
+            "bus_type": _coerce_int(pval(p, "BusType")),
+            "physical_serial": serial,
+            "firmware": str(pval(p, "FirmwareVersion", "") or "").strip(),
+            "unique_id": str(pval(p, "UniqueId", "") or "").strip(),
+            "physical_location": str(pval(p, "PhysicalLocation", "") or "").strip(),
+            "friendly_name": str(pval(p, "FriendlyName", "") or "").strip(),
+            "health": pval(p, "HealthStatus"),
+        }
+        if did is not None:
+            phys_by_id[did] = info
+        if serial:
+            phys_by_serial[serial.lower()] = info
+
+    def find_physical(idx, serial):
+        p = phys_by_id.get(idx)
+        if p is not None:
+            return p
+        if serial:
+            p = phys_by_serial.get(serial.lower())
+            if p is not None:
+                return p
+            for key, candidate in phys_by_serial.items():
+                if serial.lower() in key or key in serial.lower():
+                    return candidate
+        return None
+
+    for d in disks:
+        idx = _coerce_int(pval(d, "Number"))
+        if idx is None:
+            continue
+        serial = str(pval(d, "SerialNumber", "") or "").strip()
+        p = find_physical(idx, serial) or {}
+        bus = p.get("bus_type")
+        media = p.get("media_type")
+        result[idx] = {
+            "device_type": classify_storage_device(bus, media),
+            "bus_type": bus,
+            "bus_type_name": BUS_TYPE_NAMES.get(bus, "Unknown"),
+            "media_type": media,
+            "media_type_name": MEDIA_TYPE_NAMES.get(media, "Unknown"),
+            "is_read_only": _coerce_bool(pval(d, "IsReadOnly")),
+            "is_system": _coerce_bool(pval(d, "IsSystem")),
+            "is_boot": _coerce_bool(pval(d, "IsBoot")),
+            "firmware": p.get("firmware") or str(pval(d, "FirmwareVersion", "") or "").strip(),
+            "unique_id": p.get("unique_id") or str(pval(d, "UniqueId", "") or "").strip(),
+            "namespace_id": "",  # filled by NVMe Identify during an SSD operation
+            "physical_location": p.get("physical_location", ""),
+            "storage_serial": serial or p.get("physical_serial", ""),
+            "storage_friendly_name": p.get("friendly_name", ""),
+        }
+
+    # If MSFT_Disk failed, still expose what MSFT_PhysicalDisk reports.
+    if not disks:
+        for did, p in phys_by_id.items():
+            bus = p.get("bus_type")
+            media = p.get("media_type")
+            result[did] = {
+                "device_type": classify_storage_device(bus, media),
+                "bus_type": bus,
+                "bus_type_name": BUS_TYPE_NAMES.get(bus, "Unknown"),
+                "media_type": media,
+                "media_type_name": MEDIA_TYPE_NAMES.get(media, "Unknown"),
+                "is_read_only": None,
+                "is_system": None,
+                "is_boot": None,
+                "firmware": p.get("firmware", ""),
+                "unique_id": p.get("unique_id", ""),
+                "namespace_id": "",
+                "physical_location": p.get("physical_location", ""),
+                "storage_serial": p.get("physical_serial", ""),
+                "storage_friendly_name": p.get("friendly_name", ""),
+            }
+    return result
+
+
 # ---------- Disk enumeration & health ----------
 def get_physical_disks():
     """Return list of physical disks with basic info (index, model, serial, size)."""
@@ -117,6 +329,10 @@ def get_physical_disks():
             size = int(getattr(d, "Size", 0)) if getattr(d, "Size", None) else 0
             model = (getattr(d, "Model", "") or "").strip()
             iface = getattr(d, "InterfaceType", "") or ""
+            manufacturer = (getattr(d, "Manufacturer", "") or "").strip()
+            if manufacturer.lower() in ("(standard disk drives)", "standard disk drives"):
+                manufacturer = ""
+            firmware = (getattr(d, "FirmwareRevision", "") or "").strip()
             serial = ""
             try:
                 for pm in c.Win32_PhysicalMedia():
@@ -143,10 +359,47 @@ def get_physical_disks():
                 "serial": serial,
                 "size_bytes": size,
                 "interface": iface,
+                "manufacturer": manufacturer,
+                "firmware": firmware,
                 "drive_letters": letters
             })
     except Exception as e:
         print("WMI error while enumerating disks:", e)
+
+    # Enrich with reliable media/bus classification from the Storage WMI
+    # namespace. Existing fields above are preserved for the existing UI.
+    try:
+        storage_map = get_storage_device_map()
+    except Exception as e:
+        print("Storage classification unavailable:", e)
+        storage_map = {}
+    for disk in disks:
+        info = storage_map.get(disk.get("index"), {}) or {}
+        disk["device_type"] = info.get("device_type", "Unknown")
+        disk["bus_type"] = info.get("bus_type")
+        disk["bus_type_name"] = info.get("bus_type_name", "Unknown")
+        disk["media_type"] = info.get("media_type")
+        disk["media_type_name"] = info.get("media_type_name", "Unknown")
+        disk["is_read_only"] = info.get("is_read_only")
+        disk["is_system"] = info.get("is_system")
+        disk["is_boot"] = info.get("is_boot")
+        disk["namespace_id"] = info.get("namespace_id", "")
+        disk["unique_id"] = info.get("unique_id", "")
+        disk["physical_location"] = info.get("physical_location", "")
+        disk["storage_serial"] = info.get("storage_serial", "")
+        if not disk.get("firmware"):
+            disk["firmware"] = info.get("firmware", "")
+        # NVMe Identify is read-only and gives a reliable manufacturer name that
+        # Win32_DiskDrive often leaves blank. Failure is non-fatal.
+        if disk.get("device_type") == "NVMe SSD" and not disk.get("manufacturer"):
+            try:
+                nvme = get_nvme_device_details(disk.get("index"))
+                if nvme.get("nvme_manufacturer"):
+                    disk["manufacturer"] = nvme["nvme_manufacturer"]
+                if not disk.get("firmware") and nvme.get("nvme_firmware"):
+                    disk["firmware"] = nvme["nvme_firmware"]
+            except Exception:
+                pass
     return disks
 
 # ---------- Disk size determination ----------
@@ -270,6 +523,12 @@ def check_target_is_os_disk(disk):
     if not disk:
         return True, True
 
+    # The Storage WMI class is authoritative when it is available.
+    is_system = disk.get("is_system")
+    is_boot = disk.get("is_boot")
+    if is_system is True or is_boot is True:
+        return True, True
+
     idx = disk.get("index")
     sys_drive = (os.environ.get("SystemDrive") or "C:").rstrip("\\").upper()
     letters = {str(x).upper() for x in (disk.get("drive_letters") or [])}
@@ -279,6 +538,10 @@ def check_target_is_os_disk(disk):
     os_indices = get_os_disk_indices()
     if os_indices:
         return (idx in os_indices), True
+
+    # MSFT_Disk explicitly reported this as neither the system nor boot disk.
+    if is_system is False and is_boot is False:
+        return False, True
 
     # Could not determine the OS disk index. Do not guess.
     return False, False
@@ -317,6 +580,64 @@ def verify_target_identity(disk):
     raise RuntimeError("The selected disk is no longer detected. Aborting.")
 
 
+def validate_ssd_target(disk, expected_type, expected_size=None):
+    """
+    Re-validate an SSD target immediately before a destructive SSD operation.
+
+    Checks the device classification, identity, read-only state and OS-disk
+    status. Any mismatch aborts; the caller must not fall back to another
+    destructive method automatically.
+    """
+    if not disk:
+        raise RuntimeError("No physical disk selected.")
+    actual = disk.get("device_type") or "Unknown"
+    if actual != expected_type:
+        raise RuntimeError(
+            f"The selected device is classified as '{actual}', but this method "
+            f"requires '{expected_type}'. Aborting without erasing."
+        )
+
+    current = verify_target_identity(disk)
+    current_type = current.get("device_type") or "Unknown"
+    if current_type != expected_type:
+        raise RuntimeError(
+            f"The target now reports '{current_type}' instead of '{expected_type}'. "
+            "Aborting to prevent erasing the wrong device."
+        )
+
+    if current.get("is_read_only") is True:
+        raise RuntimeError(
+            "The selected device is read-only. Clear the read-only flag in Disk "
+            "Management/diskpart, then retry."
+        )
+
+    is_os, certain = check_target_is_os_disk(current)
+    if is_os:
+        raise RuntimeError("The selected disk contains the running operating system. Aborting.")
+    if not certain:
+        raise RuntimeError(
+            "DELitALL could not confirm that the selected disk is not the OS disk. "
+            "Aborting for safety."
+        )
+
+    original_size = expected_size if expected_size is not None else disk.get("size_bytes")
+    current_size = current.get("size_bytes")
+    if original_size and current_size and int(original_size) != int(current_size):
+        raise RuntimeError(
+            "The target capacity changed since it was selected. Aborting to prevent "
+            "erasing the wrong device."
+        )
+
+    original_uid = (disk.get("unique_id") or "").strip()
+    current_uid = (current.get("unique_id") or "").strip()
+    if original_uid and current_uid and original_uid != current_uid:
+        raise RuntimeError(
+            "The target's unique storage identifier changed. Aborting to prevent "
+            "erasing the wrong device."
+        )
+    return current
+
+
 def get_disk_health(index):
     """Best-effort disk health/status lookup used by the existing UI."""
     if not is_windows() or wmi is None:
@@ -336,8 +657,586 @@ def get_disk_health(index):
 
 
 def auto_detect_method(disk):
-    """Existing UI recommendation. Preserve the established Zero-fill default."""
-    return "Zero-fill (NIST 1-pass)"
+    """
+    Existing UI recommendation. SATA HDD keeps the established Zero-fill
+    default; SSDs get the matching Phase 2 method; unknown media gets an
+    explicit "select manually" message instead of an unsafe automatic choice.
+    """
+    device_type = (disk or {}).get("device_type") or "Unknown"
+    if device_type == "SATA HDD":
+        return "Zero-fill (NIST 1-pass)"
+    if device_type == "SATA SSD":
+        return SSD_METHOD_SATA
+    if device_type == "NVMe SSD":
+        return SSD_METHOD_NVME
+    return "Unknown device type - select method manually"
+
+# ---------- Windows storage API for SSD TRIM / NVMe deallocation ----------
+_IOCTL_STORAGE_QUERY_PROPERTY = 0x2D1400
+_IOCTL_STORAGE_GET_DEVICE_NUMBER = 0x2D1080
+_IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES = 0x2D9404
+
+_STORAGE_DEVICE_PROPERTY = 0
+_STORAGE_DEVICE_TRIM_PROPERTY = 8
+_STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY = 50
+_STORAGE_PROPERTY_STANDARD_QUERY = 0
+
+_PROTOCOL_TYPE_NVME = 3
+_NVME_DATA_TYPE_IDENTIFY = 1
+_NVME_IDENTIFY_CONTROLLER = 1
+_NVME_IDENTIFY_NAMESPACE = 0
+_NVME_IDENTIFY_NAMESPACE_LIST = 2
+
+_DEVICE_DSM_ACTION_TRIM = 0x00000001
+_DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED = 0x80000000
+_DSM_HEADER_SIZE = 32  # 28-byte header, padded for 8-byte range alignment
+
+_FILE_SHARE_READ = 0x00000001
+_FILE_SHARE_WRITE = 0x00000002
+_OPEN_EXISTING = 3
+_GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+
+_STORAGE_ERROR_HINTS = {
+    1: "The device or driver does not support this operation (ERROR_INVALID_FUNCTION).",
+    2: "The device was not found. It may be disconnected.",
+    5: "Access denied. Run DELitALL as Administrator and ensure the disk is writable.",
+    6: "The device handle became invalid.",
+    31: "The device is not connected.",
+    50: "The operation is not supported by this device or driver.",
+    55: "The device is not available.",
+    87: "The storage stack rejected the request parameters.",
+    1112: "The media changed or the device was disconnected.",
+    1117: "A device I/O error occurred.",
+    1167: "The device is not connected.",
+    121: "The device communication timed out.",
+}
+
+_KERNEL32 = None
+
+if ctypes is not None and wintypes is not None:
+    class _StoragePropertyQuery(ctypes.Structure):
+        _fields_ = [
+            ("PropertyId", wintypes.DWORD),
+            ("QueryType", wintypes.DWORD),
+            ("AdditionalParameters", ctypes.c_ubyte * 1),
+        ]
+
+    class _NvmeProtocolSpecificData(ctypes.Structure):
+        _fields_ = [
+            ("ProtocolType", wintypes.DWORD),
+            ("DataType", wintypes.DWORD),
+            ("ProtocolDataRequestValue", wintypes.DWORD),
+            ("ProtocolDataRequestSubValue", wintypes.DWORD),
+            ("ProtocolDataOffset", wintypes.DWORD),
+            ("ProtocolDataLength", wintypes.DWORD),
+            ("FixedProtocolReturnData", wintypes.DWORD),
+            ("ProtocolDataRequestSubValue2", wintypes.DWORD),
+            ("ProtocolDataRequestSubValue3", wintypes.DWORD),
+            ("ProtocolDataRequestSubValue4", wintypes.DWORD),
+        ]
+
+    class _StorageDeviceNumber(ctypes.Structure):
+        _fields_ = [
+            ("DeviceType", wintypes.DWORD),
+            ("DeviceNumber", wintypes.DWORD),
+            ("PartitionNumber", wintypes.DWORD),
+        ]
+else:
+    _StoragePropertyQuery = None
+    _NvmeProtocolSpecificData = None
+    _StorageDeviceNumber = None
+
+
+class _StorageApiError(RuntimeError):
+    def __init__(self, message, winerror=None, operation_status=None,
+                 extended_error=None, target_error=None):
+        super().__init__(message)
+        self.winerror = winerror
+        self.operation_status = operation_status
+        self.extended_error = extended_error
+        self.target_error = target_error
+
+
+def _storage_error_hint(code):
+    try:
+        code = int(code)
+    except Exception:
+        return str(code)
+    hint = _STORAGE_ERROR_HINTS.get(code)
+    if hint:
+        return hint
+    try:
+        return ctypes.FormatError(code)
+    except Exception:
+        return f"Windows error {code}"
+
+
+def _get_kernel32():
+    global _KERNEL32
+    if _KERNEL32 is not None:
+        return _KERNEL32
+    if not is_windows() or ctypes is None or wintypes is None:
+        raise RuntimeError("SSD storage APIs require Windows ctypes support.")
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.DeviceIoControl.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    k.DeviceIoControl.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.CloseHandle.restype = wintypes.BOOL
+    _KERNEL32 = k
+    return k
+
+
+def _open_physical_drive(index, write=False):
+    """
+    Open \\\\.\\PhysicalDriveN. Capability queries use zero access; destructive
+    operations request read/write so a read-only or permission problem fails
+    before any command is issued.
+    """
+    k = _get_kernel32()
+    path = r"\\.\PhysicalDrive{}".format(int(index))
+    access = (_GENERIC_READ | _GENERIC_WRITE) if write else 0
+    handle = k.CreateFileW(
+        path, access, _FILE_SHARE_READ | _FILE_SHARE_WRITE, None,
+        _OPEN_EXISTING, 0, None,
+    )
+    if not handle or handle == wintypes.HANDLE(-1).value:
+        err = ctypes.get_last_error()
+        raise _StorageApiError(
+            f"Could not open {path}: {_storage_error_hint(err)}", winerror=err)
+    return handle
+
+
+def _close_handle(handle):
+    if handle:
+        try:
+            _get_kernel32().CloseHandle(handle)
+        except Exception:
+            pass
+
+
+def _query_storage_property_on_handle(handle, property_id, out_size=4096):
+    """Run a read-only storage property query on an already-open handle."""
+    k = _get_kernel32()
+    query = _StoragePropertyQuery()
+    query.PropertyId = property_id
+    query.QueryType = _STORAGE_PROPERTY_STANDARD_QUERY
+    out = ctypes.create_string_buffer(int(out_size))
+    returned = wintypes.DWORD(0)
+    ok = k.DeviceIoControl(
+        handle, _IOCTL_STORAGE_QUERY_PROPERTY,
+        ctypes.byref(query), ctypes.sizeof(query),
+        out, int(out_size), ctypes.byref(returned), None,
+    )
+    if not ok:
+        err = ctypes.get_last_error()
+        raise _StorageApiError(
+            f"Storage property query failed: {_storage_error_hint(err)}",
+            winerror=err)
+    return out.raw[:returned.value]
+
+
+def _query_storage_property(index, property_id, out_size=4096):
+    handle = _open_physical_drive(index, write=False)
+    try:
+        return _query_storage_property_on_handle(handle, property_id, out_size)
+    finally:
+        _close_handle(handle)
+
+
+def _parse_device_descriptor(raw):
+    if len(raw) < 36:
+        raise _StorageApiError("The device returned a short storage descriptor.")
+
+    def c_string(offset):
+        if not offset or offset >= len(raw):
+            return ""
+        end = raw.find(b"\x00", offset)
+        if end < 0:
+            end = len(raw)
+        return raw[offset:end].decode("ascii", "replace").strip()
+
+    bus_type = int.from_bytes(raw[28:32], "little")
+    return {
+        "bus_type": bus_type,
+        "bus_type_name": BUS_TYPE_NAMES.get(bus_type, "Unknown"),
+        "vendor": c_string(int.from_bytes(raw[12:16], "little")),
+        "product": c_string(int.from_bytes(raw[16:20], "little")),
+        "revision": c_string(int.from_bytes(raw[20:24], "little")),
+        "serial": c_string(int.from_bytes(raw[24:28], "little")),
+    }
+
+
+def _verify_handle_matches_expected(handle, expected):
+    """
+    Re-read the storage descriptor on the *same* write handle that will carry
+    the destructive command. This closes the gap between an index-level check
+    and the actual device being addressed.
+    """
+    if not expected:
+        return
+    descriptor = _parse_device_descriptor(
+        _query_storage_property_on_handle(handle, _STORAGE_DEVICE_PROPERTY, 4096))
+
+    exp_bus = expected.get("bus_type")
+    cur_bus = descriptor.get("bus_type")
+    if exp_bus is not None and cur_bus is not None and int(exp_bus) != int(cur_bus):
+        raise _StorageApiError(
+            "The device opened for the destructive command reports a different "
+            "bus type than the validated target. Aborting before issuing any "
+            "command."
+        )
+    exp_serial = (expected.get("serial") or "").strip()
+    cur_serial = (descriptor.get("serial") or "").strip()
+    if exp_serial and cur_serial and exp_serial != cur_serial:
+        raise _StorageApiError(
+            "The device opened for the destructive command reports a different "
+            "serial than the validated target. Aborting before issuing any "
+            "command."
+        )
+    exp_product = (expected.get("product") or "").strip()
+    cur_product = (descriptor.get("product") or "").strip()
+    if exp_product and cur_product and exp_product != cur_product:
+        raise _StorageApiError(
+            "The device opened for the destructive command reports a different "
+            "model than the validated target. Aborting before issuing any command."
+        )
+
+
+def query_trim_support(index):
+    """
+    Return Windows' TRIM/deallocation capability descriptor for a physical disk.
+
+    TrimEnabled is the OS/driver-reported state. False means the OS reports
+    TRIM as disabled or unsupported; DELitALL must not silently continue.
+    """
+    try:
+        raw = _query_storage_property(index, _STORAGE_DEVICE_TRIM_PROPERTY, 64)
+    except _StorageApiError as e:
+        return {"supported": None, "enabled": None, "error": str(e)}
+    if len(raw) < 9:
+        return {"supported": None, "enabled": None,
+                "error": "The device returned a short TRIM descriptor."}
+    version = int.from_bytes(raw[0:4], "little")
+    size = int.from_bytes(raw[4:8], "little")
+    enabled = bool(raw[8])
+    return {
+        "supported": enabled,
+        "enabled": enabled,
+        "version": version,
+        "descriptor_size": size,
+        "error": None,
+    }
+
+
+def query_device_descriptor(index):
+    """Read the OS storage descriptor (bus type, vendor/product strings)."""
+    return _parse_device_descriptor(
+        _query_storage_property(index, _STORAGE_DEVICE_PROPERTY, 4096))
+
+
+def _query_nvme_identify(index, cns, nsid=0):
+    """
+    Issue a read-only NVMe Identify request through Windows' protocol-specific
+    storage query. This does not issue a sanitize/format/deallocate command.
+    """
+    if ctypes is None or wintypes is None:
+        raise RuntimeError("NVMe Identify requires Windows ctypes support.")
+    k = _get_kernel32()
+    handle = _open_physical_drive(index, write=False)
+    try:
+        input_length = 8 + ctypes.sizeof(_NvmeProtocolSpecificData)
+        inbuf = ctypes.create_string_buffer(input_length)
+        struct.pack_into("<I", inbuf, 0, _STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY)
+        struct.pack_into("<I", inbuf, 4, _STORAGE_PROPERTY_STANDARD_QUERY)
+        psd = _NvmeProtocolSpecificData()
+        psd.ProtocolType = _PROTOCOL_TYPE_NVME
+        psd.DataType = _NVME_DATA_TYPE_IDENTIFY
+        psd.ProtocolDataRequestValue = int(cns)
+        psd.ProtocolDataRequestSubValue = int(nsid)
+        psd.ProtocolDataOffset = ctypes.sizeof(_NvmeProtocolSpecificData)
+        psd.ProtocolDataLength = 4096
+        ctypes.memmove(
+            ctypes.addressof(inbuf) + 8, ctypes.byref(psd), ctypes.sizeof(psd))
+
+        data_length = 4096
+        out_size = 8 + ctypes.sizeof(_NvmeProtocolSpecificData) + data_length
+        out = ctypes.create_string_buffer(out_size)
+        returned = wintypes.DWORD(0)
+        ok = k.DeviceIoControl(
+            handle, _IOCTL_STORAGE_QUERY_PROPERTY,
+            inbuf, input_length, out, out_size, ctypes.byref(returned), None,
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            raise _StorageApiError(
+                f"NVMe Identify failed: {_storage_error_hint(err)}", winerror=err)
+        raw = out.raw[:returned.value]
+        if len(raw) < 8 + ctypes.sizeof(_NvmeProtocolSpecificData):
+            raise _StorageApiError("NVMe Identify returned an incomplete response.")
+        data_offset = int.from_bytes(raw[24:28], "little")
+        data_len = int.from_bytes(raw[28:32], "little")
+        start = 8 + data_offset
+        if start < 8 or start + data_len > len(raw):
+            raise _StorageApiError("NVMe Identify returned an invalid data offset.")
+        return raw[start:start + data_len]
+    finally:
+        _close_handle(handle)
+
+
+_NVME_VENDOR_IDS = {
+    0x144D: "Samsung",
+    0x8086: "Intel",
+    0x1344: "Micron",
+    0x15B7: "SanDisk / Western Digital",
+    0x1C5C: "SK hynix",
+    0x1E0F: "KIOXIA",
+    0x1987: "Phison",
+    0x1CC1: "ADATA",
+    0x126F: "Silicon Motion",
+    0x1B4B: "Marvell",
+    0x2646: "Kingston",
+    0x1E49: "Yangtze Memory",
+}
+
+
+def _nvme_manufacturer(vid):
+    try:
+        vid = int(vid)
+    except Exception:
+        return ""
+    return _NVME_VENDOR_IDS.get(vid, f"PCI vendor 0x{vid:04X}")
+
+
+def get_nvme_device_details(index):
+    """
+    Read NVMe controller/namespace identity and deallocation capability.
+
+    ONCS bit 2 is Dataset Management. Without it the controller does not report
+    support for the deallocation command Windows uses for TRIM.
+    """
+    ident = _query_nvme_identify(index, _NVME_IDENTIFY_CONTROLLER, 0)
+    if len(ident) < 522:
+        raise _StorageApiError("NVMe Identify Controller response was too short.")
+
+    def ascii_field(start, end):
+        return ident[start:end].decode("ascii", "replace").strip()
+
+    vid = int.from_bytes(ident[0:2], "little")
+    ssvid = int.from_bytes(ident[2:4], "little")
+    oncs = int.from_bytes(ident[520:522], "little")
+    oacs = int.from_bytes(ident[256:258], "little")
+    details = {
+        "nvme_vid": vid,
+        "nvme_ssvid": ssvid,
+        "nvme_manufacturer": _nvme_manufacturer(vid),
+        "nvme_serial": ascii_field(4, 24),
+        "nvme_model": ascii_field(24, 64),
+        "nvme_firmware": ascii_field(64, 72),
+        "nvme_oacs": oacs,
+        "nvme_oncs": oncs,
+        "nvme_dsm_supported": bool(oncs & 0x4),
+        "nvme_write_zeroes_supported": bool(oncs & 0x8),
+        "namespace_id": "",
+        "namespace_size_lba": None,
+        "namespace_size_bytes": None,
+        "namespace_eui64": "",
+        "namespace_nguid": "",
+        "lba_size": None,
+        "namespace_error": "",
+    }
+
+    try:
+        ns = _query_nvme_identify(index, _NVME_IDENTIFY_NAMESPACE, 0)
+        if len(ns) >= 128:
+            nsze = int.from_bytes(ns[0:8], "little")
+            ncap = int.from_bytes(ns[8:16], "little")
+            flbas = ns[26] & 0x0F
+            lba_size = 512
+            lba_format_offset = 128 + (4 * flbas)
+            if len(ns) >= lba_format_offset + 4:
+                lbads = ns[lba_format_offset + 2]
+                if 9 <= lbads <= 16:
+                    lba_size = 1 << lbads
+            details.update({
+                "namespace_size_lba": nsze,
+                "namespace_capacity_lba": ncap,
+                "namespace_size_bytes": nsze * lba_size,
+                "namespace_eui64": ns[120:128].hex(),
+                "namespace_nguid": ns[104:120].hex(),
+                "lba_size": lba_size,
+            })
+    except _StorageApiError as e:
+        details["namespace_error"] = str(e)
+
+    try:
+        ns_list = _query_nvme_identify(index, _NVME_IDENTIFY_NAMESPACE_LIST, 0)
+        if len(ns_list) >= 4:
+            first_nsid = int.from_bytes(ns_list[0:4], "little")
+            if first_nsid and first_nsid != 0xFFFFFFFF:
+                details["namespace_id"] = first_nsid
+    except _StorageApiError as e:
+        if not details.get("namespace_error"):
+            details["namespace_error"] = str(e)
+    return details
+
+
+def _build_dsm_trim_input(ranges):
+    """
+    Build DEVICE_MANAGE_DATA_SET_ATTRIBUTES + DEVICE_DATA_SET_RANGE[].
+
+    The header is 28 bytes; the range array must be 8-byte aligned, so the
+    first range starts at offset 32. TRIM_NOT_FS_ALLOCATED tells the storage
+    stack these LBAs are not owned by a mounted file system.
+    """
+    if not ranges:
+        raise ValueError("No TRIM ranges supplied.")
+    buffer = bytearray(_DSM_HEADER_SIZE + 16 * len(ranges))
+    struct.pack_into("<I", buffer, 0, 28)                  # Size / version
+    struct.pack_into("<I", buffer, 4, _DEVICE_DSM_ACTION_TRIM)
+    struct.pack_into("<I", buffer, 8, _DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED)
+    struct.pack_into("<I", buffer, 12, 0)                  # ParameterBlockOffset
+    struct.pack_into("<I", buffer, 16, 0)                  # ParameterBlockLength
+    struct.pack_into("<I", buffer, 20, _DSM_HEADER_SIZE)   # DataSetRangesOffset
+    struct.pack_into("<I", buffer, 24, 16 * len(ranges))   # DataSetRangesLength
+    offset = _DSM_HEADER_SIZE
+    for start, length in ranges:
+        if start < 0 or length <= 0:
+            raise ValueError("Invalid TRIM range.")
+        struct.pack_into("<qQ", buffer, offset, int(start), int(length))
+        offset += 16
+    return bytes(buffer)
+
+
+def _parse_dsm_output(raw):
+    if raw is None or len(raw) < 16:
+        return None
+    return {
+        "size": int.from_bytes(raw[0:4], "little"),
+        "action": int.from_bytes(raw[4:8], "little"),
+        "flags": int.from_bytes(raw[8:12], "little"),
+        "operation_status": int.from_bytes(raw[12:16], "little"),
+        "extended_error": int.from_bytes(raw[16:20], "little") if len(raw) >= 20 else 0,
+        "target_error": int.from_bytes(raw[20:24], "little") if len(raw) >= 24 else 0,
+    }
+
+
+def send_trim_ranges(index, size_bytes, progress_callback=None, stop_event=None,
+                     range_bytes=256 * 1024 * 1024, max_ranges=128, result=None,
+                     expected_identity=None):
+    """
+    Submit TRIM/DISCARD/Deallocate for the whole target in aligned ranges.
+
+    This is the same OS DSM interface for ATA TRIM and NVMe Dataset Management;
+    the caller chooses the method text based on the device interface. A TRUE
+    DeviceIoControl return is not enough: the DSM output status is checked and
+    any non-zero completion status raises.
+    """
+    if result is None:
+        result = {}
+    result.update({
+        "status": "NOT STARTED",
+        "ranges_total": 0,
+        "ranges_completed": 0,
+        "bytes_trimmed": 0,
+        "batches": 0,
+        "operation_status": None,
+        "last_error": "",
+    })
+
+    alignment = 4096
+    usable = (int(size_bytes) // alignment) * alignment
+    if usable <= 0:
+        result["status"] = "FAILED"
+        result["last_error"] = "Target is smaller than one aligned sector."
+        raise _StorageApiError(result["last_error"])
+
+    range_bytes = max(alignment, (int(range_bytes) // alignment) * alignment)
+    ranges = []
+    offset = 0
+    while offset < usable:
+        length = min(range_bytes, usable - offset)
+        ranges.append((offset, length))
+        offset += length
+    if not ranges:
+        result["status"] = "FAILED"
+        result["last_error"] = "No TRIM ranges were generated."
+        raise _StorageApiError(result["last_error"])
+
+    result["ranges_total"] = len(ranges)
+    k = _get_kernel32()
+    handle = None
+    try:
+        handle = _open_physical_drive(index, write=True)
+        # Confirm, on the exact handle used below, that this is still the
+        # validated target. No command has been issued yet.
+        _verify_handle_matches_expected(handle, expected_identity)
+        for start_index in range(0, len(ranges), int(max_ranges)):
+            if stop_event is not None and stop_event.is_set():
+                result["status"] = "CANCELLED"
+                result["last_error"] = "Cancelled by operator."
+                raise RuntimeError("Cancelled")
+            batch = ranges[start_index:start_index + int(max_ranges)]
+            payload = _build_dsm_trim_input(batch)
+            out_size = 64
+            out = ctypes.create_string_buffer(out_size)
+            returned = wintypes.DWORD(0)
+            ok = k.DeviceIoControl(
+                handle, _IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES,
+                payload, len(payload), out, out_size, ctypes.byref(returned), None,
+            )
+            if not ok:
+                err = ctypes.get_last_error()
+                result["status"] = "FAILED"
+                result["last_error"] = _storage_error_hint(err)
+                raise _StorageApiError(
+                    f"TRIM/DISCARD request failed: {_storage_error_hint(err)}",
+                    winerror=err)
+            parsed = _parse_dsm_output(out.raw[:returned.value])
+            if parsed is None:
+                result["status"] = "FAILED"
+                result["last_error"] = "The device returned no DSM completion status."
+                raise _StorageApiError(result["last_error"])
+            result["operation_status"] = parsed["operation_status"]
+            if (parsed["operation_status"] != 0 or parsed["extended_error"] != 0
+                    or parsed["target_error"] != 0):
+                result["status"] = "FAILED"
+                result["last_error"] = (
+                    "The device reported a DSM failure "
+                    f"(operation={parsed['operation_status']}, "
+                    f"extended={parsed['extended_error']}, "
+                    f"target={parsed['target_error']})."
+                )
+                raise _StorageApiError(
+                    result["last_error"],
+                    operation_status=parsed["operation_status"],
+                    extended_error=parsed["extended_error"],
+                    target_error=parsed["target_error"])
+            result["ranges_completed"] += len(batch)
+            result["bytes_trimmed"] += sum(length for _, length in batch)
+            result["batches"] += 1
+            if progress_callback is not None:
+                progress_callback(result["ranges_completed"], result["ranges_total"])
+        result["status"] = "SUCCESS"
+        return result
+    except Exception as e:
+        if result.get("status") not in ("CANCELLED", "FAILED"):
+            result["status"] = "FAILED"
+        if not result.get("last_error"):
+            result["last_error"] = str(e)
+        raise
+    finally:
+        _close_handle(handle)
+
 
 # ---------- Sector hashing helpers ----------
 def sha256_bytes(data: bytes) -> str:
@@ -565,7 +1464,7 @@ def _write_all(f, data):
 def _run_overwrite_passes(index, pass_builders, progress_callback,
                           stop_event=None, chunk_mb=8,
                           target_path=None, size_bytes=None,
-                          total_passes=None):
+                          total_passes=None, pre_write_check=None):
     """
     Sequentially write every pass across the whole target.
 
@@ -615,6 +1514,10 @@ def _run_overwrite_passes(index, pass_builders, progress_callback,
 
     try:
         with open(phys_path, "r+b", buffering=0) as f:
+            # Optional last-moment identity check on the exact handle that will
+            # be written. Used by the SSD path; HDD callers leave it unset.
+            if pre_write_check is not None:
+                pre_write_check(f)
             for pass_no, builder in enumerate(pass_builders, start=1):
                 if stop_event is not None and stop_event.is_set():
                     raise _WriteCancelled("Cancelled", pass_no - 1)
@@ -714,6 +1617,305 @@ def gutmann_overwrite_physical_drive(index, progress_callback, stop_event=None,
         total_passes=GUTMANN_PASS_COUNT
     )
 
+# ---------- SSD erase orchestration (Phase 2) ----------
+def _record_ssd_operation(operations, name, status, detail=""):
+    if operations is None:
+        return
+    operations.append({
+        "operation": name,
+        "status": status,
+        "detail": detail,
+        "timestamp": datetime.now().isoformat(),
+    })
+
+
+def _ssd_single_pass(index, progress_callback, stop_event=None, chunk_mb=8,
+                     target_path=None, size_bytes=None, expected_identity=None):
+    """One logical zero overwrite, recorded separately from TRIM/deallocation."""
+    chunk_size = _normalise_chunk_size(chunk_mb)
+    builders = [_zero_pass_builder(chunk_size)]
+
+    def verify_open_handle(f):
+        if not expected_identity:
+            return
+        if msvcrt is None:
+            raise RuntimeError(
+                "Unable to verify the opened target handle on this platform. "
+                "Aborting before writing."
+            )
+        try:
+            handle = msvcrt.get_osfhandle(f.fileno())
+        except Exception as e:
+            raise RuntimeError(
+                f"Unable to obtain the opened target handle for identity "
+                f"verification: {e}. Aborting before writing."
+            )
+        _verify_handle_matches_expected(handle, expected_identity)
+
+    return _run_overwrite_passes(
+        index, builders, progress_callback,
+        stop_event=stop_event, chunk_mb=chunk_mb,
+        target_path=target_path, size_bytes=size_bytes, total_passes=1,
+        pre_write_check=verify_open_handle if expected_identity else None
+    )
+
+
+def _ssd_resolve_size(index, size_bytes, target_path):
+    if size_bytes and int(size_bytes) > 0:
+        return int(size_bytes)
+    path = target_path or r"\\.\PhysicalDrive{}".format(index)
+    if pythoncom is not None:
+        try:
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+    try:
+        resolved = determine_disk_size(index, path)
+    finally:
+        if pythoncom is not None:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+    if not resolved or resolved <= 0:
+        raise RuntimeError("Unable to determine the target size. Aborting without erasing.")
+    return int(resolved)
+
+
+def sata_ssd_trim_single_pass(index, progress_callback, stop_event=None, chunk_mb=8,
+                              target_path=None, size_bytes=None,
+                              validation_callback=None, operations=None, details=None):
+    """
+    SATA SSD method: OS TRIM/DISCARD (ATA DSM) followed by one explicitly
+    separate logical zero overwrite. TRIM is not treated as physical NAND
+    erasure.
+    """
+    operations = operations if operations is not None else []
+    details = details if details is not None else {}
+    total_start = time.time()
+    size_bytes = _ssd_resolve_size(index, size_bytes, target_path)
+
+    try:
+        descriptor = query_device_descriptor(index)
+    except _StorageApiError as e:
+        details["device_descriptor_error"] = str(e)
+        raise RuntimeError(f"Unable to verify the SATA device interface: {e}")
+    details["device_descriptor"] = descriptor
+    if descriptor.get("bus_type") not in (3, 11):
+        raise RuntimeError(
+            "The OS reports this device on bus "
+            f"'{descriptor.get('bus_type_name')}', not SATA/ATA. Aborting."
+        )
+
+    trim_info = query_trim_support(index)
+    details["trim_support"] = trim_info
+    if trim_info.get("error"):
+        details["trim_status"] = "UNKNOWN"
+        _record_ssd_operation(operations, "ATA TRIM/DISCARD", "NOT PERFORMED",
+                              trim_info["error"])
+        raise RuntimeError(
+            "Could not confirm TRIM/DISCARD support: " + trim_info["error"])
+    if not trim_info.get("enabled"):
+        details["trim_status"] = "NOT ENABLED"
+        _record_ssd_operation(operations, "ATA TRIM/DISCARD", "NOT PERFORMED",
+                              "Windows reports TRIM/DISCARD as disabled or unsupported.")
+        raise RuntimeError(
+            "Windows reports TRIM/DISCARD as disabled or unsupported for this "
+            "device. DELitALL will not silently substitute another method."
+        )
+    details["trim_status"] = "ISSUED"
+
+    if validation_callback is not None:
+        validation_callback()
+    if progress_callback is not None:
+        progress_callback("trim_start", 0, 0, None, None)
+    trim_start = time.time()
+    trim_result = {}
+    try:
+        send_trim_ranges(
+            index, size_bytes,
+            progress_callback=(lambda done, total: progress_callback(
+                "trim", done, total, None, None)) if progress_callback else None,
+            stop_event=stop_event, result=trim_result,
+            expected_identity=descriptor,
+        )
+    except Exception as e:
+        details["trim_result"] = trim_result
+        details["trim_status"] = trim_result.get("status", "FAILED")
+        _record_ssd_operation(operations, "ATA TRIM/DISCARD", "FAILED", str(e))
+        raise
+    details["trim_result"] = trim_result
+    details["trim_duration_seconds"] = round(time.time() - trim_start, 2)
+    details["trim_status"] = "SUCCESS"
+    _record_ssd_operation(
+        operations, "ATA TRIM/DISCARD", "SUCCESS",
+        f"{trim_result.get('ranges_completed', 0)}/{trim_result.get('ranges_total', 0)} "
+        f"ranges; {trim_result.get('bytes_trimmed', 0)} bytes; OS DSM status 0.")
+
+    # A second identity check immediately before the separate overwrite.
+    if validation_callback is not None:
+        validation_callback()
+    if stop_event is not None and stop_event.is_set():
+        _record_ssd_operation(operations, "Single-pass logical overwrite",
+                              "NOT PERFORMED", "Cancelled after TRIM.")
+        raise RuntimeError("Cancelled")
+    if progress_callback is not None:
+        progress_callback("overwrite_start", 0, 0, 1, 1)
+    single_start = time.time()
+    try:
+        _ssd_single_pass(
+            index,
+            (lambda done, total, p, tp: progress_callback(
+                "overwrite", done, total, p, tp)) if progress_callback else (lambda *a: None),
+            stop_event=stop_event, chunk_mb=chunk_mb,
+            target_path=target_path, size_bytes=size_bytes,
+            expected_identity=descriptor,
+        )
+    except Exception as e:
+        details["single_pass_status"] = "FAILED"
+        _record_ssd_operation(operations, "Single-pass logical overwrite",
+                              "FAILED", str(e))
+        raise
+    details["single_pass_duration_seconds"] = round(time.time() - single_start, 2)
+    details["single_pass_status"] = "SUCCESS"
+    details["single_pass_bytes"] = size_bytes
+    _record_ssd_operation(
+        operations, "Single-pass logical overwrite", "SUCCESS",
+        f"One zero overwrite across {size_bytes} bytes; not a NAND erase proof.")
+    details["total_duration_seconds"] = round(time.time() - total_start, 2)
+    return time.time() - total_start
+
+
+def nvme_ssd_trim_single_pass(index, progress_callback, stop_event=None, chunk_mb=8,
+                              target_path=None, size_bytes=None,
+                              validation_callback=None, operations=None, details=None):
+    """
+    NVMe SSD method: NVMe Identify capability checks, Dataset Management
+    deallocation through the Windows DSM interface, then one explicitly
+    separate logical zero overwrite. Deallocation is not Sanitize and is not
+    cryptographic erase.
+    """
+    operations = operations if operations is not None else []
+    details = details if details is not None else {}
+    total_start = time.time()
+    size_bytes = _ssd_resolve_size(index, size_bytes, target_path)
+
+    try:
+        descriptor = query_device_descriptor(index)
+    except _StorageApiError as e:
+        details["device_descriptor_error"] = str(e)
+        raise RuntimeError(f"Unable to verify the NVMe device interface: {e}")
+    details["device_descriptor"] = descriptor
+    if descriptor.get("bus_type") != 17:
+        raise RuntimeError(
+            "The OS reports this device on bus "
+            f"'{descriptor.get('bus_type_name')}', not NVMe. Aborting."
+        )
+
+    try:
+        nvme_info = get_nvme_device_details(index)
+    except _StorageApiError as e:
+        details["nvme_error"] = str(e)
+        _record_ssd_operation(operations, "NVMe capability check", "FAILED", str(e))
+        raise RuntimeError(
+            f"Could not read NVMe controller capabilities: {e}. "
+            "DELitALL will not issue a deallocation command without confirming support."
+        )
+    details["nvme"] = nvme_info
+    details["namespace_id"] = (
+        nvme_info.get("namespace_eui64") or nvme_info.get("namespace_id") or "")
+    details["namespace_id_source"] = (
+        "EUI64" if nvme_info.get("namespace_eui64") else "NSID")
+    if not nvme_info.get("nvme_dsm_supported"):
+        details["deallocation_status"] = "NOT SUPPORTED"
+        _record_ssd_operation(
+            operations, "NVMe Dataset Management (Deallocate)", "NOT PERFORMED",
+            "The NVMe controller does not report ONCS Dataset Management support.")
+        raise RuntimeError(
+            "The NVMe controller does not report Dataset Management (deallocation) "
+            "support. DELitALL will not issue an unsupported command."
+        )
+
+    trim_info = query_trim_support(index)
+    details["trim_support"] = trim_info
+    if trim_info.get("error"):
+        details["trim_status"] = "UNKNOWN"
+        _record_ssd_operation(operations, "NVMe deallocation", "NOT PERFORMED",
+                              trim_info["error"])
+        raise RuntimeError(
+            "Could not confirm OS TRIM/deallocation support: " + trim_info["error"])
+    if not trim_info.get("enabled"):
+        details["trim_status"] = "NOT ENABLED"
+        _record_ssd_operation(operations, "NVMe deallocation", "NOT PERFORMED",
+                              "Windows reports TRIM/deallocation as disabled or unsupported.")
+        raise RuntimeError(
+            "Windows reports TRIM/deallocation as disabled or unsupported for this "
+            "NVMe device. DELitALL will not silently substitute another method."
+        )
+    details["trim_status"] = "ISSUED"
+
+    if validation_callback is not None:
+        validation_callback()
+    if progress_callback is not None:
+        progress_callback("trim_start", 0, 0, None, None)
+    trim_start = time.time()
+    trim_result = {}
+    try:
+        send_trim_ranges(
+            index, size_bytes,
+            progress_callback=(lambda done, total: progress_callback(
+                "trim", done, total, None, None)) if progress_callback else None,
+            stop_event=stop_event, result=trim_result,
+            expected_identity=descriptor,
+        )
+    except Exception as e:
+        details["trim_result"] = trim_result
+        details["trim_status"] = trim_result.get("status", "FAILED")
+        _record_ssd_operation(operations, "NVMe Dataset Management (Deallocate)",
+                              "FAILED", str(e))
+        raise
+    details["trim_result"] = trim_result
+    details["trim_duration_seconds"] = round(time.time() - trim_start, 2)
+    details["trim_status"] = "SUCCESS"
+    details["deallocation_status"] = "SUCCESS"
+    _record_ssd_operation(
+        operations, "NVMe Dataset Management (Deallocate)", "SUCCESS",
+        f"{trim_result.get('ranges_completed', 0)}/{trim_result.get('ranges_total', 0)} "
+        f"ranges; {trim_result.get('bytes_trimmed', 0)} bytes; OS DSM status 0.")
+
+    if validation_callback is not None:
+        validation_callback()
+    if stop_event is not None and stop_event.is_set():
+        _record_ssd_operation(operations, "Single-pass logical overwrite",
+                              "NOT PERFORMED", "Cancelled after deallocation.")
+        raise RuntimeError("Cancelled")
+    if progress_callback is not None:
+        progress_callback("overwrite_start", 0, 0, 1, 1)
+    single_start = time.time()
+    try:
+        _ssd_single_pass(
+            index,
+            (lambda done, total, p, tp: progress_callback(
+                "overwrite", done, total, p, tp)) if progress_callback else (lambda *a: None),
+            stop_event=stop_event, chunk_mb=chunk_mb,
+            target_path=target_path, size_bytes=size_bytes,
+            expected_identity=descriptor,
+        )
+    except Exception as e:
+        details["single_pass_status"] = "FAILED"
+        _record_ssd_operation(operations, "Single-pass logical overwrite",
+                              "FAILED", str(e))
+        raise
+    details["single_pass_duration_seconds"] = round(time.time() - single_start, 2)
+    details["single_pass_status"] = "SUCCESS"
+    details["single_pass_bytes"] = size_bytes
+    _record_ssd_operation(
+        operations, "Single-pass logical overwrite", "SUCCESS",
+        f"One zero overwrite across {size_bytes} bytes; not a NAND erase proof.")
+    details["total_duration_seconds"] = round(time.time() - total_start, 2)
+    return time.time() - total_start
+
+
 # ---------- Simulated process ----------
 def simulated_process(progress_callback, total_mb=1024, stop_event=None):
     total = total_mb * 1024 * 1024
@@ -807,10 +2009,14 @@ def sign_and_create_certificate(metadata, out_pdf_path):
     c.setFont("Helvetica-Bold", 22)
     c.drawCentredString(W/2, H - 70, "DELitALL")
     c.setFont("Helvetica-Bold", 14)
-    c.drawCentredString(W/2, H - 95, "Certificate of Secure Data Erasure")
+    subtitle = metadata.get("certificate_subtitle") or "Certificate of Secure Data Erasure"
+    c.drawCentredString(W/2, H - 95, subtitle)
     c.setFont("Helvetica", 9)
     c.setFillColor(colors.black)
-    c.drawCentredString(W/2, H - 112, "Compliant with NIST SP 800-88 | HIPAA | SOX | GDPR")
+    compliance_line = metadata.get("certificate_compliance_line")
+    if compliance_line is None:
+        compliance_line = "Compliant with NIST SP 800-88 | HIPAA | SOX | GDPR"
+    c.drawCentredString(W/2, H - 112, compliance_line)
 
     left_x = margin + 20
     y = H - 150
@@ -823,8 +2029,14 @@ def sign_and_create_certificate(metadata, out_pdf_path):
         ("Serial", metadata.get("serial", "")),
         ("Capacity", metadata.get("capacity", "")),
         ("Interface", metadata.get("interface", "")),
-        ("Health", metadata.get("health", "Unknown")),
     ]
+    # SSD-specific fields are appended only when present, so HDD certificates
+    # keep their existing layout and content.
+    if metadata.get("device_type"):
+        lines_left.append(("Device Type", metadata.get("device_type")))
+    lines_left.append(("Health", metadata.get("health", "Unknown")))
+    if metadata.get("manufacturer"):
+        lines_left.append(("Manufacturer", metadata.get("manufacturer")))
     for lbl, val in lines_left:
         c.setFont("Helvetica-Bold", 10)
         c.drawString(left_x, y, f"{lbl}:")
@@ -844,6 +2056,14 @@ def sign_and_create_certificate(metadata, out_pdf_path):
     # Only add the pass count when the operation actually performed passes.
     if metadata.get("passes_completed") is not None:
         lines_right.append(("Passes", str(metadata.get("passes_completed"))))
+    if metadata.get("trim_status"):
+        lines_right.append(("TRIM/DISCARD", str(metadata.get("trim_status"))))
+    if metadata.get("ssd_operations_summary"):
+        lines_right.append(("Operations", str(metadata.get("ssd_operations_summary"))))
+    if metadata.get("device_type") and metadata.get("trim_support"):
+        lines_right.append(("TRIM Support", str(metadata.get("trim_support"))))
+    if metadata.get("device_type") and metadata.get("verification_result"):
+        lines_right.append(("Verification", str(metadata.get("verification_result"))))
     lines_right.extend([
         ("Start Time", metadata.get("start_time", "")),
         ("End Time", metadata.get("end_time", "")),
@@ -854,7 +2074,10 @@ def sign_and_create_certificate(metadata, out_pdf_path):
         c.setFont("Helvetica-Bold", 10)
         c.drawString(right_x, y2, f"{lbl}:")
         c.setFont("Helvetica", 10)
-        c.drawString(right_x + 110, y2, f"{val}")
+        # SSD certificates carry longer values (method/operation names); use a
+        # slightly tighter label/value gap so they stay inside the page.
+        val_x = right_x + (95 if metadata.get("device_type") else 110)
+        c.drawString(val_x, y2, f"{val}")
         y2 -= 14
 
     # Hash verification summary (if present)
@@ -868,6 +2091,16 @@ def sign_and_create_certificate(metadata, out_pdf_path):
         # show a short summary: total checked, passed
         c.drawString(left_x + 6, hy, hv)
         hy -= 14
+
+    ssd_note = metadata.get("ssd_limitation_note")
+    if ssd_note:
+        c.setFont("Helvetica-Bold", 10)
+        c.drawString(left_x, hy, "SSD Erasure Note:")
+        hy -= 12
+        c.setFont("Helvetica", 9)
+        for line in textwrap.wrap(ssd_note, 92)[:5]:
+            c.drawString(left_x + 6, hy, line)
+            hy -= 11
 
     meta_y = margin + 120
     c.setFont("Helvetica-Bold", 10)
@@ -999,7 +2232,9 @@ class DELitAllApp:
             "ATA Secure Erase (placeholder)",
             "Zero-fill (3-pass)",
             "Random overwrite (1-pass)",
-            "Gutmann (35-pass, legacy)"
+            "Gutmann (35-pass, legacy)",
+            SSD_METHOD_SATA,
+            SSD_METHOD_NVME
         ], width=48)
         self.method_combo.grid(row=1, column=1, padx=6, sticky="w")
 
@@ -1122,7 +2357,7 @@ class DELitAllApp:
         ]
         self.details.insert(tk.END, "\n".join(lines))
 
-    def update_progress(self, written, total):
+    def update_progress(self, written, total, action_label="Wiping", unit="bytes"):
         pct = (written/total)*100 if total>0 else 0
         self.progress['value'] = pct
         now = time.time()
@@ -1136,7 +2371,14 @@ class DELitAllApp:
         self.eta_label.config(text=f"ETA: {eta_text}")
         pass_text = getattr(self, "_current_pass_text", "")
         prefix = f"{pass_text} | " if pass_text else ""
-        self.status_label.config(text=f"{prefix}Wiping... {pct:.2f}% ({written}/{total} bytes) | {rate/1024/1024:.2f} MB/s")
+        if unit == "bytes":
+            amount_text = f"({written}/{total} bytes)"
+            rate_text = f"{rate/1024/1024:.2f} MB/s"
+        else:
+            amount_text = f"({int(written)}/{int(total)} {unit})"
+            rate_text = f"{rate:.1f} {unit}/s"
+        self.status_label.config(
+            text=f"{prefix}{action_label}... {pct:.2f}% {amount_text} | {rate_text}")
         try:
             self.root.update_idletasks()
         except Exception:
@@ -1155,6 +2397,24 @@ class DELitAllApp:
             if not is_admin_windows():
                 messagebox.showerror("Administrator required", "Real wipe requires Administrator privileges. Run as Administrator.")
                 return
+
+            if self.selected.get("is_read_only") is True:
+                messagebox.showerror(
+                    "Read-only device",
+                    "The selected device is reported as read-only.\n"
+                    "Clear the read-only flag in Disk Management/diskpart, then retry.")
+                return
+
+            if method_gui in SSD_METHODS:
+                expected_type = "SATA SSD" if method_gui == SSD_METHOD_SATA else "NVMe SSD"
+                actual_type = self.selected.get("device_type") or "Unknown"
+                if actual_type != expected_type:
+                    messagebox.showerror(
+                        "Device type mismatch",
+                        f"The selected device is classified as:\n  {actual_type}\n\n"
+                        f"'{method_gui}' requires:\n  {expected_type}\n\n"
+                        "No erase was started. Select the correct method or device.")
+                    return
 
             # Safety: never allow the running OS disk to be selected.
             try:
@@ -1194,6 +2454,14 @@ class DELitAllApp:
             if method_gui.startswith("Gutmann"):
                 warning += ("\nNote: Gutmann is a legacy 35-pass method. "
                             "It does not by itself provide additional security on modern drives.\n")
+            if method_gui in SSD_METHODS:
+                warning += (
+                    f"\nDevice Type : {d.get('device_type') or 'Unknown'}\n"
+                    "\nSSD note: TRIM/DISCARD deallocates logical blocks. It does not\n"
+                    "guarantee physical NAND erasure and is not equivalent to NVMe\n"
+                    "Sanitize or cryptographic erase. A separate single-pass logical\n"
+                    "zero overwrite is performed and recorded.\n"
+                )
             warning += "\nContinue?"
             if not messagebox.askyesno("FINAL WARNING", warning):
                 return
@@ -1236,6 +2504,218 @@ class DELitAllApp:
                 self.status_label.config(text="Cancelling...")
         else:
             messagebox.showinfo("Not running", "No wipe running.")
+
+    def _run_ssd_wipe(self, sel, method, meta):
+        """Execute a Phase 2 SSD method using the existing progress/certificate UI."""
+        expected_type = "SATA SSD" if method == SSD_METHOD_SATA else "NVMe SSD"
+        idx = sel.get("index")
+        serial = sel.get("serial")
+
+        # Validate before any destructive work, and again before each phase.
+        validate_ssd_target(sel, expected_type, expected_size=sel.get("size_bytes"))
+        meta["device_type"] = expected_type
+        meta["interface"] = "SATA" if method == SSD_METHOD_SATA else "NVMe"
+        meta["firmware"] = sel.get("firmware") or ""
+        meta["unique_id"] = sel.get("unique_id") or ""
+        meta["manufacturer"] = sel.get("manufacturer") or ""
+
+        operations = []
+        details = {}
+        meta["ssd_operations"] = operations
+        meta["ssd_details"] = details
+
+        # Pre-wipe sampling mirrors the existing hash workflow. It is collected
+        # before TRIM so the pair represents the target before the operation.
+        sector_size = 4096
+        offsets = []
+        try:
+            offsets = select_random_sector_offsets(idx, num=30, sector_size=sector_size)
+            if offsets:
+                pre_hashes = read_sector_hashes(idx, offsets, sector_size=sector_size)
+                self.last_hashes[serial]["pre"] = {str(k): v for k, v in pre_hashes.items()}
+                self.last_hashes[serial]["offsets"] = offsets
+            else:
+                meta["hash_check_summary"] = (
+                    "No sample offsets available; post-wipe hash check skipped.")
+        except Exception as e:
+            meta["hash_check_summary"] = f"Pre-wipe hash sampling error: {e}"
+
+        def ssd_progress(phase, done, total, pass_no=None, total_passes=None):
+            if phase == "trim_start":
+                self.progress['value'] = 0
+                self._current_pass_text = "TRIM/DISCARD phase"
+                self.status_label.config(text="TRIM/DISCARD phase: validating target...")
+            elif phase == "trim":
+                self._current_pass_text = "TRIM/DISCARD phase"
+                self.update_progress(done, total, action_label="Trimming", unit="ranges")
+            elif phase == "overwrite_start":
+                self.progress['value'] = 0
+                self._current_pass_text = "Single-pass overwrite"
+                self.status_label.config(text="Single-pass logical overwrite: starting...")
+            elif phase == "overwrite":
+                self._current_pass_text = "Single-pass overwrite"
+                self.update_progress(done, total, action_label="Overwriting")
+
+        def validate_again():
+            validate_ssd_target(sel, expected_type, expected_size=sel.get("size_bytes"))
+
+        self.wipe_start_time = time.time()
+        if method == SSD_METHOD_SATA:
+            duration = sata_ssd_trim_single_pass(
+                idx, ssd_progress, stop_event=self.stop_event, chunk_mb=8,
+                size_bytes=sel.get("size_bytes"),
+                validation_callback=validate_again,
+                operations=operations, details=details)
+        else:
+            duration = nvme_ssd_trim_single_pass(
+                idx, ssd_progress, stop_event=self.stop_event, chunk_mb=8,
+                size_bytes=sel.get("size_bytes"),
+                validation_callback=validate_again,
+                operations=operations, details=details)
+
+        self._current_pass_text = ""
+        meta["duration_seconds"] = int(duration)
+        meta["end_time"] = datetime.now().isoformat()
+        meta["passes_completed"] = 1
+        meta["result"] = "LOGICAL WIPE SUCCESSFUL"
+        meta["certificate_id"] = str(uuid.uuid4())
+        meta["operator"] = OPERATOR_NAME
+        meta["health"] = get_disk_health(idx)
+
+        trim_info = details.get("trim_support") or {}
+        if trim_info.get("enabled") is True:
+            meta["trim_support"] = "Enabled"
+            meta["trim_support_detail"] = "Enabled (OS TRIM/DISCARD descriptor)"
+        elif trim_info.get("enabled") is False:
+            meta["trim_support"] = "Not enabled"
+            meta["trim_support_detail"] = "Not enabled (OS TRIM/DISCARD descriptor)"
+        else:
+            meta["trim_support"] = "Unknown"
+            meta["trim_support_detail"] = "Unknown (OS TRIM/DISCARD descriptor unavailable)"
+        if details.get("trim_status") == "SUCCESS":
+            meta["trim_status"] = "Success (OS reported)"
+        else:
+            meta["trim_status"] = str(details.get("trim_status") or "NOT PERFORMED")
+        meta["trim_ranges_completed"] = (details.get("trim_result") or {}).get(
+            "ranges_completed", 0)
+        meta["trim_ranges_total"] = (details.get("trim_result") or {}).get(
+            "ranges_total", 0)
+        meta["trim_bytes"] = (details.get("trim_result") or {}).get("bytes_trimmed", 0)
+        meta["ssd_operations_summary"] = (
+            "TRIM + 1 pass" if method == SSD_METHOD_SATA
+            else "Deallocate + 1 pass")
+        meta["verification_scope"] = (
+            "Logical single-pass overwrite; sampled sector read-back only. "
+            "Does not verify physical NAND erasure.")
+
+        nvme_info = details.get("nvme") or {}
+        if nvme_info:
+            meta["nvme_model"] = nvme_info.get("nvme_model", "")
+            meta["nvme_serial"] = nvme_info.get("nvme_serial", "")
+            meta["nvme_firmware"] = nvme_info.get("nvme_firmware", "")
+            meta["nvme_oncs"] = nvme_info.get("nvme_oncs")
+            meta["nvme_dsm_supported"] = nvme_info.get("nvme_dsm_supported")
+            meta["namespace_id"] = details.get("namespace_id", "")
+            meta["namespace_id_source"] = details.get("namespace_id_source", "")
+            meta["namespace_eui64"] = nvme_info.get("namespace_eui64", "")
+            meta["namespace_size_bytes"] = nvme_info.get("namespace_size_bytes")
+            meta["lba_size"] = nvme_info.get("lba_size")
+            if nvme_info.get("nvme_manufacturer"):
+                meta["manufacturer"] = nvme_info["nvme_manufacturer"]
+        if not meta.get("manufacturer"):
+            meta["manufacturer"] = "Unknown / not reported by OS"
+
+        # Verify the logical single-pass result with the same sampled sectors.
+        try:
+            if self.last_hashes[serial].get("offsets"):
+                offsets = self.last_hashes[serial]["offsets"]
+                post_hashes = read_sector_hashes(idx, offsets, sector_size=sector_size)
+                self.last_hashes[serial]["post"] = {
+                    str(k): v for k, v in post_hashes.items()}
+                total = len(offsets)
+                zero_hash = sha256_of_zeros(sector_size)
+                zeroed = sum(
+                    1 for v in self.last_hashes[serial]["post"].values()
+                    if v.get("hash") == zero_hash)
+                errors = sum(
+                    1 for v in self.last_hashes[serial]["post"].values()
+                    if v.get("error") is not None)
+                meta["hash_check_summary"] = (
+                    f"Checked {total} sampled sectors after single pass: "
+                    f"zeroed={zeroed}, errors={errors} (logical read-back only)")
+                if errors == 0 and zeroed == total:
+                    meta["verification_status"] = (
+                        "PASSED (all sampled sectors zeroed after single pass)")
+                elif errors:
+                    meta["verification_status"] = (
+                        "ERROR (could not read all sampled sectors)")
+                    meta["result"] = "WIPE COMPLETED - VERIFICATION ERROR"
+                else:
+                    meta["verification_status"] = (
+                        "FAILED (sampled sectors not all zeroed)")
+                    meta["result"] = "WIPE COMPLETED - VERIFICATION FAILED"
+                meta["pre_hashes"] = self.last_hashes[serial]["pre"]
+                meta["post_hashes"] = self.last_hashes[serial]["post"]
+            else:
+                meta["hash_check_summary"] = (
+                    "No pre-wipe sample offsets; post-wipe hash check skipped.")
+                meta["verification_status"] = "NOT PERFORMED"
+        except Exception as e:
+            meta["hash_check_summary"] = f"Post-wipe hash check error: {e}"
+            meta["verification_status"] = "ERROR"
+
+        # Keep the existing optional quick-format behaviour, after verification.
+        if self.format_var.get() and not self.stop_event.is_set():
+            try:
+                rc, out_text = format_disk_via_diskpart(idx)
+                meta["format_log"] = out_text
+            except Exception:
+                pass
+
+        meta["ssd_limitation_note"] = (
+            "TRIM/DISCARD deallocates logical blocks and is not proof of physical "
+            "NAND erasure. It is not equivalent to NVMe Sanitize or cryptographic "
+            "erase. Verification covers sampled logical sectors only. This report "
+            "is not a NIST certification or formal compliance claim."
+        )
+        _ver = str(meta.get("verification_status", "NOT PERFORMED"))
+        if _ver.startswith("PASSED"):
+            meta["verification_result"] = "PASSED (sampled sectors)"
+        elif _ver.startswith("FAILED"):
+            meta["verification_result"] = "FAILED (sampled sectors)"
+        elif _ver.startswith("ERROR"):
+            meta["verification_result"] = "ERROR (read-back)"
+        else:
+            meta["verification_result"] = "NOT PERFORMED"
+        meta["certificate_subtitle"] = "Certificate of Logical SSD Data Erasure"
+        meta["certificate_compliance_line"] = (
+            "SSD logical erasure report | Not a NIST certification or compliance claim")
+
+        slug = "sata_ssd" if method == SSD_METHOD_SATA else "nvme_ssd"
+        out = sign_and_create_certificate(
+            meta, f"delitall_certificate_{meta.get('serial')}_{slug}.pdf")
+
+        verification = meta.get("verification_status", "NOT PERFORMED")
+        if meta.get("result") == "LOGICAL WIPE SUCCESSFUL":
+            self.status_label.config(text=f"SSD wipe complete. Certificate: {out}")
+            note = ("\n\nNote: TRIM/DISCARD is a logical deallocation operation. "
+                    "It does not prove physical NAND erasure.")
+            if verification.startswith("PASSED") or verification == "NOT PERFORMED":
+                messagebox.showinfo(
+                    "Done", f"SSD wipe complete.\nCertificate saved:\n{out}{note}")
+            else:
+                messagebox.showwarning(
+                    "SSD wipe complete - verification warning",
+                    f"SSD wipe complete.\nVerification: {verification}\n"
+                    f"Certificate saved:\n{out}{note}")
+        else:
+            self.status_label.config(text=f"{meta.get('result')}. Certificate: {out}")
+            messagebox.showwarning(
+                "SSD verification warning",
+                f"{meta.get('result')}.\nCertificate saved:\n{out}")
+
+        if self.last_hashes[serial].get("pre") or self.last_hashes[serial].get("post"):
+            self.hash_btn.config(state="normal")
 
     def run_wipe(self, method, target=None):
         # The target is snapshotted by on_start so a selection change cannot
@@ -1289,6 +2769,10 @@ class DELitAllApp:
                 messagebox.showinfo("Done", f"Simulation complete.\nCertificate saved:\n{out}")
                 # enable hash button for simulation
                 self.hash_btn.config(state="normal")
+            elif method in SSD_METHODS:
+                # Phase 2 SSD path: TRIM/DISCARD + separately recorded single
+                # pass. All validation and certification live in the handler.
+                self._run_ssd_wipe(sel, method, meta)
             elif method == "Zero-fill (NIST 1-pass)":
                 # Real wipe path:
                 # 1) compute random offsets & pre-hash (requires admin/raw read)
@@ -1495,7 +2979,26 @@ class DELitAllApp:
                 messagebox.showinfo("ATA Secure Erase", "ATA Secure Erase is device-specific and not automated here. Use vendor tools.")
         except Exception as e:
             if "cancel" in str(e).lower() or self.stop_event.is_set():
-                meta["duration_seconds"] = 0
+                if method in SSD_METHODS:
+                    meta["duration_seconds"] = (
+                        int(time.time() - self.wipe_start_time)
+                        if self.wipe_start_time else 0)
+                    meta["certificate_subtitle"] = "Certificate of Incomplete SSD Operation"
+                    meta["certificate_compliance_line"] = (
+                        "SSD logical erasure report | Not a NIST certification or compliance claim")
+                    meta["ssd_limitation_note"] = (
+                        "This SSD operation did not complete. TRIM/DISCARD deallocates "
+                        "logical blocks and is not proof of physical NAND erasure. It is "
+                        "not equivalent to NVMe Sanitize or cryptographic erase. This "
+                        "report is not a NIST certification or formal compliance claim.")
+                    _ssd_details = meta.get("ssd_details") or {}
+                    if _ssd_details.get("trim_status"):
+                        meta["trim_status"] = str(_ssd_details.get("trim_status"))
+                    if not meta.get("verification_status"):
+                        meta["verification_status"] = "NOT PERFORMED"
+                        meta["verification_result"] = "NOT PERFORMED"
+                else:
+                    meta["duration_seconds"] = 0
                 meta["end_time"] = datetime.now().isoformat()
                 meta["result"] = "CANCELLED"
                 meta["passes_completed"] = getattr(e, "passes_completed", 0)
