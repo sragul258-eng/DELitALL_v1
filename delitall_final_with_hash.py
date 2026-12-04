@@ -14,6 +14,7 @@ import json
 import subprocess
 import uuid
 import random
+import secrets
 import hashlib
 import struct
 import textwrap
@@ -81,6 +82,14 @@ OPERATOR_NAME = "DELitAll Operator"
 SSD_METHOD_SATA = "SATA SSD - TRIM + Single Pass"
 SSD_METHOD_NVME = "NVMe SSD - TRIM + Single Pass"
 SSD_METHODS = (SSD_METHOD_SATA, SSD_METHOD_NVME)
+
+# ATA Secure Erase method identifiers (Phase 3A). These are real ATA Security
+# feature-set commands issued through the Windows ATA pass-through interface.
+# Normal and Enhanced erase are separate modes; Enhanced is never substituted
+# silently for Normal (or the reverse).
+ATA_METHOD_NORMAL = "ATA Secure Erase (SATA SSD)"
+ATA_METHOD_ENHANCED = "ATA Enhanced Secure Erase (SATA SSD)"
+ATA_METHODS = (ATA_METHOD_NORMAL, ATA_METHOD_ENHANCED)
 
 # ---------- Helpers ----------
 def resource_path(fname: str) -> str:
@@ -712,6 +721,49 @@ _STORAGE_ERROR_HINTS = {
     121: "The device communication timed out.",
 }
 
+# ---------- ATA pass-through (Phase 3A) ----------
+# IOCTL_ATA_PASS_THROUGH_DIRECT is the documented Windows interface for
+# issuing ATA commands to a directly attached SATA device. It is not a file
+# write and it is not a simulation: the command bytes below are delivered to
+# the drive firmware. Windows 8+ may reject ATA Security Group commands when
+# not running under WinPE; that rejection is reported as a failure and never
+# replaced with a different destructive method.
+_IOCTL_ATA_PASS_THROUGH_DIRECT = 0x0004D030
+_IOCTL_ATA_PASS_THROUGH = 0x0004D02C
+
+_ATA_FLAGS_DRDY_REQUIRED = 0x01
+_ATA_FLAGS_DATA_IN = 0x02
+_ATA_FLAGS_DATA_OUT = 0x04
+_ATA_FLAGS_48BIT_COMMAND = 0x08
+
+_ATA_CMD_IDENTIFY_DEVICE = 0xEC
+_ATA_CMD_SECURITY_SET_PASSWORD = 0xF1
+_ATA_CMD_SECURITY_UNLOCK = 0xF2
+_ATA_CMD_SECURITY_ERASE_PREPARE = 0xF3
+_ATA_CMD_SECURITY_ERASE_UNIT = 0xF4
+_ATA_CMD_SECURITY_DISABLE_PASSWORD = 0xF6
+
+_ATA_SECURITY_COMMANDS = {
+    _ATA_CMD_SECURITY_SET_PASSWORD,
+    _ATA_CMD_SECURITY_UNLOCK,
+    _ATA_CMD_SECURITY_ERASE_PREPARE,
+    _ATA_CMD_SECURITY_ERASE_UNIT,
+    _ATA_CMD_SECURITY_DISABLE_PASSWORD,
+}
+
+# ATA Security command data is one 512-byte sector: word 0 is the control word,
+# words 1-16 are the 32-byte password, words 17-255 are reserved.
+_ATA_PASSWORD_LENGTH = 32
+_ATA_SECURITY_DATA_SIZE = 512
+
+# Ambiguous characters are deliberately excluded so an emergency recovery code
+# can be read aloud without transcription errors.
+_ATA_PASSWORD_ALPHABET = (
+    "ABCDEFGHJKLMNPQRSTUVWXYZ"
+    "abcdefghijkmnopqrstuvwxyz"
+    "23456789"
+)
+
 _KERNEL32 = None
 
 if ctypes is not None and wintypes is not None:
@@ -742,10 +794,27 @@ if ctypes is not None and wintypes is not None:
             ("DeviceNumber", wintypes.DWORD),
             ("PartitionNumber", wintypes.DWORD),
         ]
+
+    class _AtaPassThroughDirect(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.USHORT),
+            ("AtaFlags", wintypes.USHORT),
+            ("PathId", ctypes.c_ubyte),
+            ("TargetId", ctypes.c_ubyte),
+            ("Lun", ctypes.c_ubyte),
+            ("ReservedAsUchar", ctypes.c_ubyte),
+            ("DataTransferLength", wintypes.ULONG),
+            ("TimeOutValue", wintypes.ULONG),
+            ("ReservedAsUlong", wintypes.ULONG),
+            ("DataBuffer", ctypes.c_void_p),
+            ("PreviousTaskFile", ctypes.c_ubyte * 8),
+            ("CurrentTaskFile", ctypes.c_ubyte * 8),
+        ]
 else:
     _StoragePropertyQuery = None
     _NvmeProtocolSpecificData = None
     _StorageDeviceNumber = None
+    _AtaPassThroughDirect = None
 
 
 class _StorageApiError(RuntimeError):
@@ -1235,6 +1304,777 @@ def send_trim_ranges(index, size_bytes, progress_callback=None, stop_event=None,
             result["last_error"] = str(e)
         raise
     finally:
+        _close_handle(handle)
+
+
+# ---------- ATA Security / Secure Erase (Phase 3A) ----------
+class _AtaCommandError(_StorageApiError):
+    def __init__(self, message, winerror=None, status=None, error=None,
+                 command=None):
+        super().__init__(message, winerror=winerror)
+        self.status = status
+        self.error = error
+        self.command = command
+
+
+class _AtaRecoveryRequired(RuntimeError):
+    """
+    Raised only when a temporary ATA password may still be active and could
+    lock the drive after the next power cycle. The recovery code is held on the
+    exception object so the UI can display it once; it is never written to a
+    certificate, JSON metadata, or log.
+    """
+    def __init__(self, message, recovery_code):
+        super().__init__(message)
+        self.recovery_code = recovery_code
+        self.recovery_required = True
+
+
+class _AtaCredential:
+    """In-memory temporary ATA user password. Wiped after use."""
+    def __init__(self):
+        text = "".join(
+            secrets.choice(_ATA_PASSWORD_ALPHABET)
+            for _ in range(_ATA_PASSWORD_LENGTH))
+        self._data = bytearray(text.encode("ascii"))
+        self._wiped = False
+
+    def payload(self):
+        return bytes(self._data)
+
+    def recovery_code(self):
+        return bytes(self._data).decode("ascii", "replace")
+
+    def wipe(self):
+        if self._wiped:
+            return
+        for i in range(len(self._data)):
+            self._data[i] = 0
+        self._wiped = True
+
+    def __del__(self):
+        try:
+            self.wipe()
+        except Exception:
+            pass
+
+
+def _ata_aligned_buffer(size, alignment=4096):
+    """Allocate a host buffer and return an aligned pointer inside it."""
+    if ctypes is None or wintypes is None:
+        raise RuntimeError("ATA pass-through requires Windows ctypes support.")
+    raw = ctypes.create_string_buffer(int(size) + int(alignment))
+    address = ctypes.addressof(raw)
+    aligned = (address + int(alignment) - 1) & ~(int(alignment) - 1)
+    return raw, ctypes.c_void_p(aligned)
+
+
+def _ata_pass_through(handle, command, features=0, sector_count=0,
+                      sector_number=0, cylinder_low=0, cylinder_high=0,
+                      device=0, data=None, data_in=False, timeout=30,
+                      flags=0, expected_identity=None):
+    """
+    Issue one ATA command through IOCTL_ATA_PASS_THROUGH_DIRECT.
+
+    This is the real Windows ATA pass-through interface. A successful
+    DeviceIoControl return is not enough: the returned ATA status/error
+    registers are checked as well.
+    """
+    if ctypes is None or wintypes is None or _AtaPassThroughDirect is None:
+        raise RuntimeError("ATA pass-through requires Windows ctypes support.")
+    if expected_identity:
+        _verify_handle_matches_expected(handle, expected_identity)
+
+    k = _get_kernel32()
+    payload = bytes(data) if data is not None else b""
+    if data_in and payload:
+        raise ValueError("An ATA data-in command cannot supply an output payload.")
+    if not data_in and payload and len(payload) != _ATA_SECURITY_DATA_SIZE:
+        raise ValueError("ATA Security command data must be exactly 512 bytes.")
+
+    transfer_size = _ATA_SECURITY_DATA_SIZE if (data_in or payload) else 0
+    raw = None
+    pointer = None
+    if transfer_size:
+        raw, pointer = _ata_aligned_buffer(transfer_size, 4096)
+        if payload:
+            ctypes.memmove(pointer.value, payload, len(payload))
+
+    aptd = _AtaPassThroughDirect()
+    aptd.Length = ctypes.sizeof(_AtaPassThroughDirect)
+    aptd.AtaFlags = int(flags) | _ATA_FLAGS_DRDY_REQUIRED
+    if data_in:
+        aptd.AtaFlags |= _ATA_FLAGS_DATA_IN
+    elif payload:
+        aptd.AtaFlags |= _ATA_FLAGS_DATA_OUT
+    aptd.PathId = 0
+    aptd.TargetId = 0
+    aptd.Lun = 0
+    aptd.ReservedAsUchar = 0
+    aptd.DataTransferLength = transfer_size
+    aptd.TimeOutValue = max(1, int(timeout))
+    aptd.ReservedAsUlong = 0
+    aptd.DataBuffer = pointer.value if pointer is not None else None
+
+    registers = [features, sector_count, sector_number, cylinder_low,
+                 cylinder_high, device, command, 0]
+    for i, value in enumerate(registers):
+        aptd.PreviousTaskFile[i] = 0
+        aptd.CurrentTaskFile[i] = int(value) & 0xFF
+
+    out = _AtaPassThroughDirect()
+    out.Length = ctypes.sizeof(_AtaPassThroughDirect)
+    returned = wintypes.DWORD(0)
+    ok = k.DeviceIoControl(
+        handle, _IOCTL_ATA_PASS_THROUGH_DIRECT,
+        ctypes.byref(aptd), ctypes.sizeof(aptd),
+        ctypes.byref(out), ctypes.sizeof(out),
+        ctypes.byref(returned), None,
+    )
+    if not ok:
+        err = ctypes.get_last_error()
+        hint = _storage_error_hint(err)
+        if command in _ATA_SECURITY_COMMANDS and err in (1, 5, 31, 50, 87, 1117):
+            hint += (
+                " Windows 8 and later may block ATA Security Group commands "
+                "outside WinPE. No erase was performed and no fallback method "
+                "was attempted."
+            )
+        raise _AtaCommandError(
+            f"ATA command 0x{int(command):02X} failed: {hint}",
+            winerror=err, command=command)
+
+    status = int(out.CurrentTaskFile[6])
+    error = int(out.CurrentTaskFile[0])
+    if status & 0x80:
+        raise _AtaCommandError(
+            f"ATA command 0x{int(command):02X} returned with BSY still set "
+            f"(status=0x{status:02X}, error=0x{error:02X}).",
+            status=status, error=error, command=command)
+    if status & 0x01 or status & 0x20:
+        raise _AtaCommandError(
+            f"ATA command 0x{int(command):02X} failed "
+            f"(status=0x{status:02X}, error=0x{error:02X}).",
+            status=status, error=error, command=command)
+
+    if data_in:
+        if raw is None or pointer is None:
+            raise _AtaCommandError(
+                f"ATA command 0x{int(command):02X} returned no data buffer.",
+                status=status, error=error, command=command)
+        return ctypes.string_at(pointer.value, transfer_size)
+    return None
+
+
+def _ata_string(words, start, count):
+    raw = bytearray()
+    for i in range(start, start + count):
+        word = words[i]
+        raw.append(word & 0xFF)
+        raw.append((word >> 8) & 0xFF)
+    for i in range(0, len(raw) - 1, 2):
+        raw[i], raw[i + 1] = raw[i + 1], raw[i]
+    return bytes(raw).decode("ascii", "replace").strip("\x00 ").strip()
+
+
+def parse_ata_identify(data):
+    """Parse the 512-byte IDENTIFY DEVICE response into useful fields."""
+    if not data or len(data) < 512:
+        raise _AtaCommandError("IDENTIFY DEVICE returned fewer than 512 bytes.")
+    words = list(struct.unpack("<256H", data[:512]))
+
+    def erase_time(word):
+        if word in (0, 0xFFFF):
+            return None
+        if word & 0x8000:
+            value = word & 0x7FFF
+        else:
+            value = word & 0x00FF
+        if value == 0:
+            return None
+        return value * 2  # minutes
+
+    security = words[128]
+    lba48 = (words[100] | (words[101] << 16) |
+             (words[102] << 32) | (words[103] << 48))
+    lba28 = words[60] | (words[61] << 16)
+    sector_size = 512
+    if words[106] & 0x1000:
+        exponent = words[106] & 0x000F
+        if 0 <= exponent <= 6:
+            sector_size = 512 << exponent
+    total_sectors = lba48 if lba48 else lba28
+    transport = words[222]
+    transport_major = (transport >> 12) & 0x0F
+    rotation = words[217]
+    if rotation == 1:
+        rotation_text = "Non-rotating (SSD)"
+    elif 0x0401 <= rotation <= 0xFFFE:
+        rotation_text = f"{rotation} RPM"
+    else:
+        rotation_text = "Not reported"
+
+    return {
+        "serial": _ata_string(words, 10, 10),
+        "firmware": _ata_string(words, 23, 4),
+        "model": _ata_string(words, 27, 20),
+        "word_82": words[82],
+        "word_83": words[83],
+        "word_84": words[84],
+        "word_85": words[85],
+        "word_86": words[86],
+        "word_87": words[87],
+        "word_88": words[88],
+        "word_89": words[89],
+        "word_90": words[90],
+        "word_128": security,
+        "word_217": rotation,
+        "word_222": transport,
+        "security_supported": bool(security & 0x0001),
+        "security_enabled": bool(security & 0x0002),
+        "security_locked": bool(security & 0x0004),
+        "security_frozen": bool(security & 0x0008),
+        "security_count_expired": bool(security & 0x0010),
+        "enhanced_erase_supported": bool(security & 0x0020),
+        "master_password_capability": (
+            "Maximum" if (security & 0x0100) else "High"),
+        "normal_erase_time_minutes": erase_time(words[89]),
+        "enhanced_erase_time_minutes": erase_time(words[90]),
+        "transport_major": transport_major,
+        "transport_minor": (transport >> 8) & 0x0F,
+        "transport": (
+            "SATA" if transport_major == 1 else
+            "ATA" if transport_major == 0 else
+            f"Transport {transport_major}"),
+        "rotation_rate": rotation_text,
+        "is_rotational": bool(0x0401 <= rotation <= 0xFFFE),
+        "lba48_sectors": lba48,
+        "lba28_sectors": lba28,
+        "logical_sector_size": sector_size,
+        "capacity_bytes": (total_sectors * sector_size) if total_sectors else None,
+    }
+
+
+def _ata_identify_on_handle(handle, expected_identity=None):
+    data = _ata_pass_through(
+        handle, _ATA_CMD_IDENTIFY_DEVICE, data_in=True, timeout=30,
+        expected_identity=expected_identity)
+    return parse_ata_identify(data)
+
+
+def query_ata_identify(index, expected_identity=None):
+    """Read-only ATA IDENTIFY DEVICE query (no security state change)."""
+    handle = _open_physical_drive(index, write=False)
+    try:
+        return _ata_identify_on_handle(handle, expected_identity)
+    finally:
+        _close_handle(handle)
+
+
+def _ata_security_payload(password, identifier=0, security_level=0,
+                          erase_mode=0):
+    if len(password) != _ATA_PASSWORD_LENGTH:
+        raise ValueError("ATA password must be exactly 32 bytes.")
+    buffer = bytearray(_ATA_SECURITY_DATA_SIZE)
+    control = 0
+    if identifier:
+        control |= 0x0001
+    if security_level:
+        control |= 0x0100
+    if erase_mode:
+        control |= 0x0002
+    struct.pack_into("<H", buffer, 0, control)
+    buffer[2:2 + _ATA_PASSWORD_LENGTH] = password
+    return bytes(buffer)
+
+
+def _ata_security_command(handle, command, password=None, enhanced=False,
+                          timeout=30, expected_identity=None):
+    if command == _ATA_CMD_SECURITY_ERASE_PREPARE:
+        return _ata_pass_through(
+            handle, command, timeout=timeout,
+            expected_identity=expected_identity)
+    if password is None:
+        raise ValueError("This ATA Security command requires a password.")
+    erase_mode = 1 if (
+        command == _ATA_CMD_SECURITY_ERASE_UNIT and enhanced) else 0
+    payload = _ata_security_payload(password, erase_mode=erase_mode)
+    # Newer ATA standards put the erase mode in the control word; older drives
+    # also inspect the Features register. Setting both is compatible.
+    features = 0x02 if (
+        command == _ATA_CMD_SECURITY_ERASE_UNIT and enhanced) else 0
+    return _ata_pass_through(
+        handle, command, features=features, data=payload, data_in=False,
+        timeout=timeout, expected_identity=expected_identity)
+
+
+def _ata_security_state_summary(identify):
+    if not identify:
+        return "Unknown"
+    if not identify.get("security_supported"):
+        return "Not supported"
+    states = ["enabled" if identify.get("security_enabled") else "disabled"]
+    if identify.get("security_locked"):
+        states.append("locked")
+    if identify.get("security_frozen"):
+        states.append("frozen")
+    if identify.get("security_count_expired"):
+        states.append("count expired")
+    return ", ".join(states)
+
+
+def validate_ata_security_target(identify, enhanced=False):
+    """Refuse unsafe ATA Security states before any password is set."""
+    if not identify:
+        raise RuntimeError("ATA IDENTIFY data is unavailable.")
+    if not identify.get("security_supported"):
+        raise RuntimeError(
+            "The drive does not report ATA Security feature-set support. "
+            "ATA Secure Erase is unavailable; no other destructive method "
+            "was substituted.")
+    if identify.get("security_frozen"):
+        raise RuntimeError(
+            "The drive is in the ATA Security FROZEN state. Security commands "
+            "are refused until the drive is power-cycled (a full power removal, "
+            "not a reboot). No erase was performed.")
+    if identify.get("security_locked"):
+        raise RuntimeError(
+            "The drive is ATA Security LOCKED. It must be unlocked with its "
+            "existing password before DELitALL can erase it. No erase was "
+            "performed.")
+    if identify.get("security_enabled"):
+        raise RuntimeError(
+            "The drive already has ATA Security enabled (a user password is "
+            "set). DELitALL will not guess or replace an existing password. "
+            "Remove the existing password with the vendor tool, then retry. "
+            "No erase was performed.")
+    if identify.get("security_count_expired"):
+        raise RuntimeError(
+            "The drive's ATA Security password attempt counter has expired. "
+            "The drive will not accept security commands until it is reset by "
+            "the vendor. No erase was performed.")
+    if identify.get("transport_major") != 1:
+        raise RuntimeError(
+            "The drive does not report a direct SATA transport "
+            f"(reported: {identify.get('transport')}). ATA Security Group "
+            "commands are not permitted through this controller mode. No erase "
+            "was performed.")
+    if identify.get("is_rotational"):
+        raise RuntimeError(
+            "The drive reports a rotational rate "
+            f"({identify.get('rotation_rate')}), so it is not an SSD. This "
+            "method is restricted to SATA SSDs. No erase was performed.")
+    if enhanced and not identify.get("enhanced_erase_supported"):
+        raise RuntimeError(
+            "The drive does not report Enhanced Security Erase support. "
+            "DELitALL will not silently substitute normal Secure Erase. "
+            "Select the normal ATA Secure Erase method or use the vendor tool. "
+            "No erase was performed.")
+
+
+def _try_disable_password(handle, credential, operations, details, reason):
+    """
+    Remove the temporary user password after a failure or cancellation.
+
+    If the drive reports LOCKED (for example because it was power-cycled after
+    SET PASSWORD), SECURITY UNLOCK is issued first with the same temporary
+    password. The existing-password LOCKED case is refused earlier; this path
+    only ever uses the credential DELitALL generated for this operation.
+    """
+    locked = False
+    try:
+        state = _ata_identify_on_handle(handle)
+        locked = bool(state.get("security_locked"))
+        details["cleanup_security_state"] = _ata_security_state_summary(state)
+    except Exception as e:
+        details["cleanup_identify_error"] = str(e)
+
+    if locked:
+        try:
+            _ata_security_command(
+                handle, _ATA_CMD_SECURITY_UNLOCK,
+                credential.payload(), timeout=60)
+            details["password_unlocked"] = True
+            details["password_unlock_error"] = ""
+            _record_ssd_operation(
+                operations, "ATA SECURITY UNLOCK", "SUCCESS",
+                reason + " Temporary password accepted; drive unlocked.")
+        except Exception as e:
+            details["password_unlocked"] = False
+            details["password_unlock_error"] = str(e)
+            details["password_disabled"] = False
+            details["password_disable_error"] = (
+                "The drive is locked and SECURITY UNLOCK failed: " + str(e))
+            _record_ssd_operation(
+                operations, "ATA SECURITY UNLOCK", "FAILED",
+                reason + " " + str(e))
+            return False, e
+
+    try:
+        _ata_security_command(
+            handle, _ATA_CMD_SECURITY_DISABLE_PASSWORD,
+            credential.payload(), timeout=60)
+        details["password_disabled"] = True
+        details["password_disable_error"] = ""
+        _record_ssd_operation(
+            operations, "ATA SECURITY DISABLE PASSWORD", "SUCCESS",
+            reason + " Temporary password removed.")
+        return True, None
+    except Exception as e:
+        details["password_disabled"] = False
+        details["password_disable_error"] = str(e)
+        _record_ssd_operation(
+            operations, "ATA SECURITY DISABLE PASSWORD", "FAILED",
+            reason + " " + str(e))
+        return False, e
+
+
+def ata_secure_erase(index, progress_callback, stop_event=None,
+                     enhanced=False, size_bytes=None,
+                     validation_callback=None, operations=None, details=None,
+                     expected_identity=None):
+    """
+    Execute a real ATA Security erase sequence on a directly attached SATA SSD:
+
+        IDENTIFY DEVICE
+        SECURITY SET PASSWORD (temporary random user password)
+        SECURITY ERASE PREPARE
+        SECURITY ERASE UNIT (Normal or Enhanced)
+        IDENTIFY DEVICE (post-erase security-state verification)
+
+    Normal and Enhanced are separate modes. Enhanced is never substituted for
+    Normal, and no other destructive method is used as a fallback.
+    """
+    operations = operations if operations is not None else []
+    details = details if details is not None else {}
+    total_start = time.time()
+    details["ata_method"] = "Enhanced" if enhanced else "Normal"
+    details["ata_enhanced_requested"] = bool(enhanced)
+    details["erase_unit_issued"] = False
+    details["completion_status"] = "NOT STARTED"
+    details["final_security_state"] = "Unknown"
+    details["verification_result"] = "NOT PERFORMED"
+    details["credential_generated"] = False
+    details["credential_never_stored"] = True
+
+    handle = None
+    credential = None
+    try:
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("Cancelled")
+        if validation_callback is not None:
+            validation_callback()
+
+        try:
+            descriptor = query_device_descriptor(index)
+        except _StorageApiError as e:
+            details["device_descriptor_error"] = str(e)
+            raise RuntimeError(f"Unable to verify the SATA device interface: {e}")
+        details["device_descriptor"] = descriptor
+        if descriptor.get("bus_type") not in (3, 11):
+            raise RuntimeError(
+                "The OS reports this device on bus "
+                f"'{descriptor.get('bus_type_name')}', not SATA/ATA. Aborting.")
+        if expected_identity is None:
+            expected_identity = descriptor
+
+        handle = _open_physical_drive(index, write=True)
+        _verify_handle_matches_expected(handle, expected_identity)
+
+        if progress_callback is not None:
+            progress_callback("ata_identify", 0, 0, None, None)
+        identify_before = _ata_identify_on_handle(handle)
+        details["identify_before"] = identify_before
+        details["ata_security_supported"] = identify_before.get(
+            "security_supported")
+        details["ata_enhanced_supported"] = identify_before.get(
+            "enhanced_erase_supported")
+        details["security_state_before"] = _ata_security_state_summary(
+            identify_before)
+        details["ata_reported_normal_erase_minutes"] = identify_before.get(
+            "normal_erase_time_minutes")
+        details["ata_reported_enhanced_erase_minutes"] = identify_before.get(
+            "enhanced_erase_time_minutes")
+        _record_ssd_operation(
+            operations, "ATA IDENTIFY DEVICE", "SUCCESS",
+            f"Model={identify_before.get('model')}; "
+            f"Serial={identify_before.get('serial')}; "
+            f"Firmware={identify_before.get('firmware')}; "
+            f"Transport={identify_before.get('transport')}; "
+            f"Security={details['security_state_before']}; "
+            f"Enhanced erase="
+            f"{'supported' if details['ata_enhanced_supported'] else 'not supported'}.")
+
+        validate_ata_security_target(identify_before, enhanced=enhanced)
+
+        if size_bytes and identify_before.get("capacity_bytes"):
+            selected = int(size_bytes)
+            reported = int(identify_before["capacity_bytes"])
+            if abs(selected - reported) > 1024 * 1024:
+                raise RuntimeError(
+                    "The ATA IDENTIFY capacity does not match the selected "
+                    f"target ({reported} vs {selected} bytes). Aborting to "
+                    "prevent erasing the wrong device.")
+
+        reported_minutes = (
+            identify_before.get("enhanced_erase_time_minutes") if enhanced
+            else identify_before.get("normal_erase_time_minutes"))
+        if reported_minutes:
+            estimated_seconds = int(reported_minutes) * 60
+            timeout = max(120, estimated_seconds * 2 + 300)
+        else:
+            estimated_seconds = None
+            timeout = 7200
+        timeout = min(int(timeout), 24 * 3600)
+        details["ata_reported_erase_minutes"] = reported_minutes
+        details["ata_erase_estimated_seconds"] = estimated_seconds
+        details["ata_erase_timeout_seconds"] = timeout
+
+        if validation_callback is not None:
+            validation_callback()
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("Cancelled")
+
+        credential = _AtaCredential()
+        details["credential_generated"] = True
+        details["credential_length_bytes"] = _ATA_PASSWORD_LENGTH
+
+        if progress_callback is not None:
+            progress_callback("ata_set_password", 0, 0, None, None)
+        try:
+            _ata_security_command(
+                handle, _ATA_CMD_SECURITY_SET_PASSWORD,
+                credential.payload(), timeout=60,
+                expected_identity=expected_identity)
+        except Exception as e:
+            _record_ssd_operation(
+                operations, "ATA SECURITY SET PASSWORD", "FAILED", str(e))
+            details["password_set"] = False
+            details["completion_status"] = "FAILED"
+            raise
+        details["password_set"] = True
+        _record_ssd_operation(
+            operations, "ATA SECURITY SET PASSWORD", "SUCCESS",
+            "Temporary user password set in drive security memory; value not recorded.")
+
+        if stop_event is not None and stop_event.is_set():
+            details["completion_status"] = "CANCELLED"
+            disabled, _ = _try_disable_password(
+                handle, credential, operations, details,
+                "Operation cancelled after setting the temporary password.")
+            if not disabled:
+                raise _AtaRecoveryRequired(
+                    "Operation was cancelled after the temporary ATA password "
+                    "was set, and the password could not be removed. The drive "
+                    "may be security-enabled or locked after the next power "
+                    "cycle. A recovery credential is available.",
+                    credential.recovery_code())
+            raise RuntimeError("Cancelled")
+
+        if validation_callback is not None:
+            validation_callback()
+        if stop_event is not None and stop_event.is_set():
+            details["completion_status"] = "CANCELLED"
+            disabled, _ = _try_disable_password(
+                handle, credential, operations, details,
+                "Operation cancelled before ATA erase preparation.")
+            if not disabled:
+                raise _AtaRecoveryRequired(
+                    "Operation was cancelled before ATA erase preparation, and "
+                    "the temporary password could not be removed. The drive may "
+                    "be security-enabled or locked after the next power cycle. "
+                    "A recovery credential is available.",
+                    credential.recovery_code())
+            raise RuntimeError("Cancelled")
+
+        if progress_callback is not None:
+            progress_callback("ata_erase_prepare", 0, 0, None, None)
+        try:
+            _ata_security_command(
+                handle, _ATA_CMD_SECURITY_ERASE_PREPARE, timeout=60,
+                expected_identity=expected_identity)
+        except Exception as e:
+            _record_ssd_operation(
+                operations, "ATA SECURITY ERASE PREPARE", "FAILED", str(e))
+            details["erase_prepare"] = False
+            details["completion_status"] = "FAILED"
+            disabled, _ = _try_disable_password(
+                handle, credential, operations, details,
+                "ATA ERASE PREPARE failed.")
+            if not disabled:
+                raise _AtaRecoveryRequired(
+                    f"ATA ERASE PREPARE failed ({e}) and the temporary password "
+                    "could not be removed. The drive may be security-enabled or "
+                    "locked after the next power cycle. A recovery credential "
+                    "is available.",
+                    credential.recovery_code())
+            raise
+        details["erase_prepare"] = True
+        _record_ssd_operation(
+            operations, "ATA SECURITY ERASE PREPARE", "SUCCESS",
+            "Drive prepared for the immediately following SECURITY ERASE UNIT command.")
+
+        # SECURITY ERASE PREPARE must be immediately followed by ERASE UNIT.
+        # No identity query or other command is inserted between them.
+        if progress_callback is not None:
+            progress_callback(
+                "ata_erase_start", 0,
+                estimated_seconds if estimated_seconds else 0, None, None)
+        details["erase_unit_issued"] = True
+        _record_ssd_operation(
+            operations,
+            "ATA Enhanced Security Erase Unit" if enhanced
+            else "ATA Security Erase Unit",
+            "STARTED",
+            f"Issued SECURITY ERASE UNIT (mode="
+            f"{'Enhanced' if enhanced else 'Normal'}); waiting for drive completion.")
+
+        timer_stop = threading.Event()
+        timer_thread = None
+        if progress_callback is not None:
+            def _timer():
+                started = time.time()
+                while not timer_stop.wait(2):
+                    elapsed = time.time() - started
+                    try:
+                        progress_callback(
+                            "ata_erase_wait", elapsed,
+                            estimated_seconds if estimated_seconds else 0,
+                            None, None)
+                    except Exception:
+                        pass
+            timer_thread = threading.Thread(target=_timer, daemon=True)
+            timer_thread.start()
+        try:
+            _ata_security_command(
+                handle, _ATA_CMD_SECURITY_ERASE_UNIT,
+                credential.payload(), enhanced=enhanced, timeout=timeout)
+        except Exception as e:
+            details["erase_unit_status"] = "FAILED"
+            details["completion_status"] = "FAILED"
+            _record_ssd_operation(
+                operations,
+                "ATA Enhanced Security Erase Unit" if enhanced
+                else "ATA Security Erase Unit",
+                "FAILED", str(e))
+            disabled, _ = _try_disable_password(
+                handle, credential, operations, details,
+                "ATA SECURITY ERASE UNIT failed.")
+            if not disabled:
+                raise _AtaRecoveryRequired(
+                    f"ATA SECURITY ERASE UNIT failed ({e}) and the temporary "
+                    "password could not be removed. The drive may be "
+                    "security-enabled or locked after the next power cycle. "
+                    "A recovery credential is available.",
+                    credential.recovery_code())
+            raise
+        finally:
+            timer_stop.set()
+            if timer_thread is not None:
+                timer_thread.join(timeout=1.0)
+
+        details["erase_unit_status"] = "SUCCESS"
+        _record_ssd_operation(
+            operations,
+            "ATA Enhanced Security Erase Unit" if enhanced
+            else "ATA Security Erase Unit",
+            "SUCCESS",
+            "SECURITY ERASE UNIT completed with no ATA error reported.")
+
+        # The standard says security is disabled and the user password is
+        # invalidated on success. Verify the drive's reported state instead of
+        # assuming it.
+        post_identify = None
+        post_error = None
+        for _attempt in range(5):
+            try:
+                post_identify = _ata_identify_on_handle(handle)
+                break
+            except Exception as e:
+                post_error = e
+                time.sleep(2)
+        if post_identify is None:
+            details["identify_after_error"] = (
+                str(post_error) if post_error else "Unknown")
+            details["final_security_state"] = (
+                "Unknown (post-erase IDENTIFY failed)")
+            details["completion_status"] = (
+                "COMMAND COMPLETED - FINAL STATE UNKNOWN")
+            details["verification_result"] = (
+                "UNKNOWN (post-erase IDENTIFY failed)")
+            _record_ssd_operation(
+                operations, "Post-erase ATA IDENTIFY DEVICE", "FAILED",
+                details["identify_after_error"])
+            raise _AtaRecoveryRequired(
+                "The ATA erase command reported success, but the drive did not "
+                "answer the post-erase identity check. The final security state "
+                "is unknown. A temporary recovery credential is available.",
+                credential.recovery_code())
+
+        details["identify_after"] = post_identify
+        details["security_state_after"] = _ata_security_state_summary(
+            post_identify)
+        details["final_security_state"] = details["security_state_after"]
+
+        if post_identify.get("security_enabled") or post_identify.get("security_locked"):
+            disabled, _ = _try_disable_password(
+                handle, credential, operations, details,
+                "Post-erase security state still reports enabled/locked.")
+            post_identify = None
+            try:
+                post_identify = _ata_identify_on_handle(handle)
+            except Exception:
+                pass
+            if not disabled:
+                details["completion_status"] = (
+                    "COMMAND COMPLETED - SECURITY STATE NOT CLEARED")
+                details["verification_result"] = (
+                    "FAILED (security state not cleared)")
+                raise _AtaRecoveryRequired(
+                    "The ATA erase command completed, but the drive still "
+                    "reports ATA Security enabled or locked. The temporary "
+                    "password could not be removed. A recovery credential is "
+                    "available.",
+                    credential.recovery_code())
+            if post_identify is None:
+                details["final_security_state"] = (
+                    "Unknown (post-disable IDENTIFY failed)")
+                details["completion_status"] = (
+                    "COMMAND COMPLETED - FINAL STATE UNKNOWN")
+                details["verification_result"] = (
+                    "UNKNOWN (post-disable IDENTIFY failed)")
+                raise _AtaRecoveryRequired(
+                    "The ATA erase command completed and the temporary password "
+                    "was removed, but the drive did not answer the post-disable "
+                    "identity check. The final security state is unknown. A "
+                    "recovery credential is available.",
+                    credential.recovery_code())
+            details["identify_after"] = post_identify
+            details["security_state_after"] = _ata_security_state_summary(
+                post_identify)
+            details["final_security_state"] = details["security_state_after"]
+            if (post_identify.get("security_enabled") or
+                    post_identify.get("security_locked")):
+                details["completion_status"] = (
+                    "COMMAND COMPLETED - SECURITY STATE NOT CLEARED")
+                details["verification_result"] = (
+                    "FAILED (security state not cleared)")
+                raise _AtaRecoveryRequired(
+                    "The ATA erase command completed, but the drive still "
+                    "reports ATA Security enabled or locked after the temporary "
+                    "password was removed. A recovery credential is available.",
+                    credential.recovery_code())
+            details["verification_result"] = "SECURITY DISABLED AFTER ERASE"
+        else:
+            details["verification_result"] = (
+                "PASSED (security disabled after erase)")
+
+        details["completion_status"] = "SUCCESS"
+        details["total_duration_seconds"] = round(time.time() - total_start, 2)
+        return time.time() - total_start
+    finally:
+        if credential is not None:
+            credential.wipe()
         _close_handle(handle)
 
 
@@ -2037,6 +2877,17 @@ def sign_and_create_certificate(metadata, out_pdf_path):
     lines_left.append(("Health", metadata.get("health", "Unknown")))
     if metadata.get("manufacturer"):
         lines_left.append(("Manufacturer", metadata.get("manufacturer")))
+    # ATA-specific fields are appended only for Phase 3A certificates, so HDD
+    # and Phase 2 SSD certificate output keeps its existing layout.
+    if metadata.get("ata_details"):
+        if metadata.get("firmware"):
+            lines_left.append(("Firmware", metadata.get("firmware")))
+        lines_left.append((
+            "ATA Security",
+            metadata.get("ata_security_support", "Unknown")))
+        lines_left.append((
+            "Enhanced Erase",
+            metadata.get("ata_enhanced_support", "Unknown")))
     for lbl, val in lines_left:
         c.setFont("Helvetica-Bold", 10)
         c.drawString(left_x, y, f"{lbl}:")
@@ -2062,8 +2913,29 @@ def sign_and_create_certificate(metadata, out_pdf_path):
         lines_right.append(("Operations", str(metadata.get("ssd_operations_summary"))))
     if metadata.get("device_type") and metadata.get("trim_support"):
         lines_right.append(("TRIM Support", str(metadata.get("trim_support"))))
-    if metadata.get("device_type") and metadata.get("verification_result"):
+    if (metadata.get("device_type") and metadata.get("verification_result")
+            and not metadata.get("ata_details")):
         lines_right.append(("Verification", str(metadata.get("verification_result"))))
+    if metadata.get("ata_details"):
+        lines_right.append((
+            "Security Before",
+            metadata.get("ata_security_state_before", "Unknown")))
+        lines_right.append((
+            "Security After",
+            metadata.get("ata_security_state_after", "Unknown")))
+        lines_right.append((
+            "ATA Completion",
+            metadata.get("ata_completion_status", "Unknown")))
+        lines_right.append((
+            "Final State",
+            metadata.get("ata_final_security_state", "Unknown")))
+        lines_right.append((
+            "ATA Verification",
+            metadata.get("ata_verification_result", "NOT PERFORMED")))
+        if metadata.get("ata_reported_erase_time"):
+            lines_right.append((
+                "Reported Time",
+                metadata.get("ata_reported_erase_time")))
     lines_right.extend([
         ("Start Time", metadata.get("start_time", "")),
         ("End Time", metadata.get("end_time", "")),
@@ -2092,13 +2964,21 @@ def sign_and_create_certificate(metadata, out_pdf_path):
         c.drawString(left_x + 6, hy, hv)
         hy -= 14
 
-    ssd_note = metadata.get("ssd_limitation_note")
-    if ssd_note:
+    note_title = None
+    note_text = None
+    if metadata.get("ata_limitation_note"):
+        note_title = "ATA Secure Erase Note:"
+        note_text = metadata.get("ata_limitation_note")
+    elif metadata.get("ssd_limitation_note"):
+        note_title = "SSD Erasure Note:"
+        note_text = metadata.get("ssd_limitation_note")
+    if note_text:
         c.setFont("Helvetica-Bold", 10)
-        c.drawString(left_x, hy, "SSD Erasure Note:")
+        c.drawString(left_x, hy, note_title)
         hy -= 12
         c.setFont("Helvetica", 9)
-        for line in textwrap.wrap(ssd_note, 92)[:5]:
+        max_lines = 7 if metadata.get("ata_limitation_note") else 5
+        for line in textwrap.wrap(note_text, 92)[:max_lines]:
             c.drawString(left_x + 6, hy, line)
             hy -= 11
 
@@ -2229,7 +3109,8 @@ class DELitAllApp:
         self.method_combo = ttk.Combobox(opt, textvariable=self.method_var, values=[
             "Simulate",
             "Zero-fill (NIST 1-pass)",
-            "ATA Secure Erase (placeholder)",
+            ATA_METHOD_NORMAL,
+            ATA_METHOD_ENHANCED,
             "Zero-fill (3-pass)",
             "Random overwrite (1-pass)",
             "Gutmann (35-pass, legacy)",
@@ -2405,8 +3286,11 @@ class DELitAllApp:
                     "Clear the read-only flag in Disk Management/diskpart, then retry.")
                 return
 
-            if method_gui in SSD_METHODS:
-                expected_type = "SATA SSD" if method_gui == SSD_METHOD_SATA else "NVMe SSD"
+            if method_gui in SSD_METHODS or method_gui in ATA_METHODS:
+                if method_gui == SSD_METHOD_NVME:
+                    expected_type = "NVMe SSD"
+                else:
+                    expected_type = "SATA SSD"
                 actual_type = self.selected.get("device_type") or "Unknown"
                 if actual_type != expected_type:
                     messagebox.showerror(
@@ -2462,6 +3346,24 @@ class DELitAllApp:
                     "Sanitize or cryptographic erase. A separate single-pass logical\n"
                     "zero overwrite is performed and recorded.\n"
                 )
+            if method_gui in ATA_METHODS:
+                warning += (
+                    f"\nDevice Type : {d.get('device_type') or 'Unknown'}\n"
+                    "\nATA Secure Erase uses the drive's own firmware command.\n"
+                    "The drive must be a direct SATA SSD, not frozen, and must not\n"
+                    "already have an ATA security password set. Windows 8+ may block\n"
+                    "ATA Security Group commands outside WinPE. If blocked, no erase\n"
+                    "occurs and DELitALL will not fall back to another method.\n"
+                    "Once the erase command is issued it cannot be cancelled.\n"
+                    "The optional Quick-format step is not performed for ATA\n"
+                    "Secure Erase.\n"
+                )
+                if method_gui == ATA_METHOD_ENHANCED:
+                    warning += (
+                        "Enhanced mode is a separate operation. If the drive does not\n"
+                        "report Enhanced support, DELitALL will refuse to run and will\n"
+                        "not substitute normal Secure Erase.\n"
+                    )
             warning += "\nContinue?"
             if not messagebox.askyesno("FINAL WARNING", warning):
                 return
@@ -2717,6 +3619,310 @@ class DELitAllApp:
         if self.last_hashes[serial].get("pre") or self.last_hashes[serial].get("post"):
             self.hash_btn.config(state="normal")
 
+    def _show_ata_recovery_code(self, code):
+        """Display a one-time recovery credential. It is never written to disk."""
+        if not code:
+            return
+        win = tk.Toplevel(self.root)
+        win.title("ATA Recovery Credential")
+        win.geometry("660x320")
+        win.configure(bg="#fff4e5")
+        tk.Label(
+            win, text="ATA SECURITY RECOVERY CREDENTIAL",
+            font=("Segoe UI", 12, "bold"), bg="#fff4e5", fg="#a33"
+        ).pack(pady=(12, 6))
+        tk.Label(
+            win,
+            text=(
+                "The ATA erase did not leave the drive in a confirmed "
+                "security-disabled\nstate. Record this one-time credential now. "
+                "It is not written to the\ncertificate, JSON metadata, or any log. "
+                "It may be required to unlock\nthe drive with a vendor tool after "
+                "a power cycle."),
+            justify="left", bg="#fff4e5"
+        ).pack(padx=16, pady=6, anchor="w")
+        entry = tk.Entry(win, width=64, font=("Consolas", 11))
+        entry.insert(0, code)
+        entry.configure(state="readonly")
+        entry.pack(padx=16, pady=8)
+
+        def copy_code():
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(code)
+                messagebox.showinfo(
+                    "Copied", "Recovery credential copied to the clipboard.")
+            except Exception as e:
+                messagebox.showerror("Copy failed", str(e))
+
+        tk.Button(win, text="Copy to clipboard", command=copy_code).pack(pady=4)
+        tk.Button(win, text="I have recorded it", command=win.destroy).pack(
+            pady=(4, 12))
+
+    def _run_ata_wipe(self, sel, method, meta):
+        """Execute a real ATA Secure Erase using the existing progress UI."""
+        enhanced = (method == ATA_METHOD_ENHANCED)
+        idx = sel.get("index")
+        serial = sel.get("serial")
+
+        meta["device_type"] = "SATA SSD"
+        meta["interface"] = "SATA"
+        meta["firmware"] = sel.get("firmware") or ""
+        meta["unique_id"] = sel.get("unique_id") or ""
+        meta["manufacturer"] = (
+            sel.get("manufacturer") or "Unknown / not reported by OS")
+        meta["ata_method"] = "Enhanced" if enhanced else "Normal"
+
+        try:
+            validate_ssd_target(
+                sel, "SATA SSD", expected_size=sel.get("size_bytes"))
+        except Exception as e:
+            self.status_label.config(text=f"ATA Secure Erase refused: {e}")
+            messagebox.showerror("ATA Secure Erase refused", str(e))
+            return
+
+        operations = []
+        details = {}
+        meta["ata_operations"] = operations
+        meta["ata_details"] = details
+
+        def ata_progress(phase, done, total, pass_no=None, total_passes=None):
+            if phase == "ata_identify":
+                self._current_pass_text = "ATA IDENTIFY"
+                self.progress['value'] = 0
+                self.status_label.config(text="Reading ATA IDENTIFY DEVICE...")
+            elif phase == "ata_set_password":
+                self._current_pass_text = "ATA Security"
+                self.status_label.config(
+                    text="Setting temporary ATA security credential...")
+            elif phase == "ata_erase_prepare":
+                self._current_pass_text = "ATA Security"
+                self.status_label.config(
+                    text="Preparing ATA Security Erase...")
+            elif phase == "ata_erase_start":
+                self._current_pass_text = "ATA Secure Erase"
+                self.progress['value'] = 0
+                self.status_label.config(
+                    text="ATA Secure Erase issued. The drive does not report "
+                         "progress; this may take minutes. Do not power off.")
+            elif phase == "ata_erase_wait":
+                elapsed = float(done or 0)
+                estimated = float(total or 0)
+                self._current_pass_text = "ATA Secure Erase"
+                if estimated > 0:
+                    pct = min(99.0, (elapsed / estimated) * 100.0)
+                    self.progress['value'] = pct
+                    remaining = max(estimated - elapsed, 0)
+                    self.status_label.config(
+                        text=f"ATA Secure Erase in progress... elapsed "
+                             f"{format_seconds(int(elapsed))}; estimated remaining "
+                             f"{format_seconds(int(remaining))}. Do not power off.")
+                else:
+                    self.status_label.config(
+                        text=f"ATA Secure Erase in progress... elapsed "
+                             f"{format_seconds(int(elapsed))}. The drive did not "
+                             "report an estimated time. Do not power off.")
+
+        def validate_again():
+            validate_ssd_target(
+                sel, "SATA SSD", expected_size=sel.get("size_bytes"))
+
+        self.wipe_start_time = time.time()
+        try:
+            duration = ata_secure_erase(
+                idx, ata_progress, stop_event=self.stop_event,
+                enhanced=enhanced, size_bytes=sel.get("size_bytes"),
+                validation_callback=validate_again,
+                operations=operations, details=details)
+        except Exception as e:
+            self._current_pass_text = ""
+            meta["end_time"] = datetime.now().isoformat()
+            meta["duration_seconds"] = (
+                int(time.time() - self.wipe_start_time)
+                if self.wipe_start_time else 0)
+            meta["certificate_id"] = str(uuid.uuid4())
+            meta["operator"] = OPERATOR_NAME
+            try:
+                meta["health"] = get_disk_health(idx)
+            except Exception:
+                meta["health"] = "Unknown"
+            meta["ata_security_support"] = (
+                "Supported" if details.get("ata_security_supported")
+                else "Not supported"
+                if details.get("ata_security_supported") is False else "Unknown")
+            meta["ata_enhanced_support"] = (
+                "Supported" if details.get("ata_enhanced_supported")
+                else "Not supported"
+                if details.get("ata_enhanced_supported") is False else "Unknown")
+            meta["ata_security_state_before"] = details.get(
+                "security_state_before", "Unknown")
+            meta["ata_security_state_after"] = details.get(
+                "security_state_after", "Unknown")
+            meta["ata_completion_status"] = details.get(
+                "completion_status", "FAILED")
+            meta["ata_final_security_state"] = details.get(
+                "final_security_state", "Unknown")
+            meta["ata_verification_result"] = details.get(
+                "verification_result", "NOT PERFORMED")
+            meta["ssd_operations_summary"] = (
+                "ATA Enhanced Secure Erase" if enhanced
+                else "ATA Secure Erase")
+            meta["certificate_compliance_line"] = (
+                "ATA Secure Erase report | Not a NIST certification or "
+                "compliance claim")
+            meta["ata_limitation_note"] = (
+                "ATA Secure Erase is a drive-firmware command, not a host "
+                "overwrite. Completion is reported only when the drive returns "
+                "success and the post-erase ATA security state can be confirmed. "
+                "Windows 8 and later may block ATA Security Group commands "
+                "outside WinPE; no fallback method is attempted. This report is "
+                "not a NIST certification or formal compliance claim.")
+
+            destructive_issued = bool(
+                details.get("password_set") or details.get("erase_unit_issued"))
+            cert_note = ""
+            if destructive_issued:
+                if str(meta["ata_completion_status"]).startswith(
+                        "COMMAND COMPLETED"):
+                    meta["result"] = "ATA SECURE ERASE COMPLETION UNKNOWN"
+                    meta["certificate_subtitle"] = (
+                        "Certificate of ATA Secure Erase Completion Unknown")
+                elif details.get("erase_unit_issued"):
+                    meta["result"] = "ATA SECURE ERASE FAILED"
+                    meta["certificate_subtitle"] = (
+                        "Certificate of ATA Secure Erase Failure")
+                elif (meta["ata_completion_status"] == "CANCELLED" or
+                      self.stop_event.is_set() or
+                      "cancel" in str(e).lower()):
+                    meta["result"] = "CANCELLED"
+                    meta["certificate_subtitle"] = (
+                        "Certificate of Incomplete ATA Secure Erase")
+                else:
+                    meta["result"] = "ATA SECURE ERASE FAILED"
+                    meta["certificate_subtitle"] = (
+                        "Certificate of Incomplete ATA Secure Erase")
+                try:
+                    out = sign_and_create_certificate(
+                        meta,
+                        f"delitall_certificate_{meta.get('serial')}_ata_failed.pdf")
+                    meta["certificate_created"] = True
+                    cert_note = f"\nCertificate saved:\n{out}"
+                except Exception as cert_error:
+                    cert_note = (
+                        f"\nCertificate could not be created: {cert_error}")
+
+            if getattr(e, "recovery_required", False):
+                self._show_ata_recovery_code(
+                    getattr(e, "recovery_code", ""))
+            if self.stop_event.is_set() or "cancel" in str(e).lower():
+                self.status_label.config(text="ATA Secure Erase cancelled.")
+                messagebox.showinfo(
+                    "Cancelled", "ATA Secure Erase cancelled." + cert_note)
+            else:
+                self.status_label.config(
+                    text=f"ATA Secure Erase failed: {e}")
+                messagebox.showerror(
+                    "ATA Secure Erase failed", f"{e}{cert_note}")
+            return
+
+        self._current_pass_text = ""
+        meta["duration_seconds"] = int(duration)
+        meta["end_time"] = datetime.now().isoformat()
+        meta["certificate_id"] = str(uuid.uuid4())
+        meta["operator"] = OPERATOR_NAME
+        try:
+            meta["health"] = get_disk_health(idx)
+        except Exception:
+            meta["health"] = "Unknown"
+
+        identify_before = details.get("identify_before") or {}
+        if identify_before.get("model"):
+            meta["model"] = identify_before["model"]
+        if identify_before.get("serial"):
+            meta["serial"] = identify_before["serial"]
+        if identify_before.get("firmware"):
+            meta["firmware"] = identify_before["firmware"]
+        if identify_before.get("capacity_bytes"):
+            meta["capacity"] = (
+                f"{identify_before['capacity_bytes'] / (1024 ** 3):.2f} GB")
+
+        meta["ata_security_support"] = (
+            "Supported" if details.get("ata_security_supported")
+            else "Not supported")
+        meta["ata_enhanced_support"] = (
+            "Supported" if details.get("ata_enhanced_supported")
+            else "Not supported")
+        meta["ata_security_state_before"] = details.get(
+            "security_state_before", "Unknown")
+        meta["ata_security_state_after"] = details.get(
+            "security_state_after", "Unknown")
+        meta["ata_completion_status"] = details.get(
+            "completion_status", "SUCCESS")
+        meta["ata_final_security_state"] = details.get(
+            "final_security_state", "Unknown")
+        meta["ata_verification_result"] = details.get(
+            "verification_result", "NOT PERFORMED")
+        meta["ata_reported_erase_time"] = (
+            f"{details.get('ata_reported_erase_minutes')} min"
+            if details.get("ata_reported_erase_minutes") else "Not reported")
+        meta["ata_erase_timeout_seconds"] = details.get(
+            "ata_erase_timeout_seconds")
+        meta["ata_transport"] = identify_before.get("transport", "Unknown")
+        meta["ata_rotation_rate"] = identify_before.get(
+            "rotation_rate", "Unknown")
+        meta["ssd_operations_summary"] = (
+            "ATA Enhanced Secure Erase" if enhanced else "ATA Secure Erase")
+        meta["verification_result"] = meta["ata_verification_result"]
+        meta["certificate_subtitle"] = (
+            "Certificate of ATA Enhanced Secure Erase" if enhanced
+            else "Certificate of ATA Secure Erase")
+        meta["certificate_compliance_line"] = (
+            "ATA Secure Erase report | Not a NIST certification or compliance claim")
+        meta["ata_limitation_note"] = (
+            "ATA Secure Erase is executed by the drive firmware using the ATA "
+            "Security feature set. Normal mode writes an all-zero or all-one "
+            "pattern to the user-addressable area; Enhanced mode is "
+            "vendor-defined and also covers reallocated, spare, and "
+            "over-provisioned areas. DELitALL reports success only when the "
+            "command completes and the post-erase security state is confirmed "
+            "disabled. Windows 8 and later may block ATA Security Group "
+            "commands outside WinPE; no fallback method is attempted. This "
+            "report is not a NIST certification or formal compliance claim.")
+
+        if details.get("completion_status") == "SUCCESS":
+            meta["result"] = "ATA SECURE ERASE SUCCESSFUL"
+        else:
+            meta["result"] = (
+                "ATA SECURE ERASE COMPLETED - VERIFICATION "
+                + str(details.get("verification_result", "UNKNOWN")))
+
+        try:
+            out = sign_and_create_certificate(
+                meta,
+                f"delitall_certificate_{meta.get('serial')}_ata_"
+                f"{'enhanced' if enhanced else 'normal'}.pdf")
+            meta["certificate_created"] = True
+            cert_line = f"Certificate saved:\n{out}"
+        except Exception as cert_error:
+            meta["certificate_created"] = False
+            cert_line = f"Certificate could not be created: {cert_error}"
+        if meta["certificate_created"]:
+            self.status_label.config(
+                text=f"ATA Secure Erase complete. Certificate: {out}")
+        else:
+            self.status_label.config(
+                text=f"ATA Secure Erase complete. {cert_line}")
+        if meta["result"] == "ATA SECURE ERASE SUCCESSFUL":
+            messagebox.showinfo(
+                "Done",
+                f"ATA Secure Erase completed successfully.\n"
+                f"Final ATA security state: {meta['ata_final_security_state']}\n"
+                f"{cert_line}")
+        else:
+            messagebox.showwarning(
+                "ATA Secure Erase completed - verification warning",
+                f"{meta['result']}\n{cert_line}")
+
     def run_wipe(self, method, target=None):
         # The target is snapshotted by on_start so a selection change cannot
         # redirect the operation to another physical disk.
@@ -2773,6 +3979,10 @@ class DELitAllApp:
                 # Phase 2 SSD path: TRIM/DISCARD + separately recorded single
                 # pass. All validation and certification live in the handler.
                 self._run_ssd_wipe(sel, method, meta)
+            elif method in ATA_METHODS:
+                # Phase 3A real ATA Security command path. The handler owns
+                # validation, completion reporting, and certificate creation.
+                self._run_ata_wipe(sel, method, meta)
             elif method == "Zero-fill (NIST 1-pass)":
                 # Real wipe path:
                 # 1) compute random offsets & pre-hash (requires admin/raw read)
@@ -2976,7 +4186,10 @@ class DELitAllApp:
                 if self.last_hashes[serial].get("pre") or self.last_hashes[serial].get("post"):
                     self.hash_btn.config(state="normal")
             else:
-                messagebox.showinfo("ATA Secure Erase", "ATA Secure Erase is device-specific and not automated here. Use vendor tools.")
+                messagebox.showinfo(
+                    "Unknown method",
+                    "The selected wipe method is not recognized. No operation "
+                    "was performed.")
         except Exception as e:
             if "cancel" in str(e).lower() or self.stop_event.is_set():
                 if method in SSD_METHODS:
